@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # HOSP — Ghana Hospital Management System
 
 A React and Node/MySQL development system for CHPS compounds, clinics, health centres, maternity homes, polyclinics, and hospitals. It follows common patient, visit, referral, inpatient, diagnostics, pharmacy, billing, maternal/child, and community-care workflows.
@@ -90,3 +91,7 @@ The interface is a working development build; access control supports facility i
 ## Deployment and clinical safety
 
 This is not production-ready clinical software. Before use with real patients, complete Ghana-specific privacy and clinical governance review, ward/care-team access rules, validated migrations, backup/restore drills, encryption-at-rest, security testing, operational monitoring, and review of applicable GHS reporting requirements. Do not enter real patient data or use it for patient care until those controls have been implemented and approved. Seeded records are fictional.
+=======
+# hospital_management
+A multi tenant hospital management that works for the various institutions in Ghana.
+>>>>>>> dbf157c0309af21a616f232a9a15ad2dda517fe9
