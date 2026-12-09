@@ -92,6 +92,8 @@ export function moduleForApiPath(path) {
   if (/^\/(households|outreach)(?:\/|$)/.test(path)) return 'community_care';
   if (/^\/(messages|staff\/colleagues)(?:\/|$)/.test(path)) return 'team_messages';
   if (/^\/reports(?:\/|$)/.test(path)) return 'reports';
+  if (/^\/beds(?:\/|$)/.test(path)) return 'admissions';
+  if (/^\/facility-services(?:\/|$)/.test(path) || /^\/facility-(?:wards|beds|reporting-settings)(?:\/|$)/.test(path)) return 'facility_settings';
   if (/^\/admin(?:\/|$)/.test(path)) return 'staff_access';
   if (/^\/facility-settings(?:\/|$)/.test(path)) return 'facility_settings';
   return null;

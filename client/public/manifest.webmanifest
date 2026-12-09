@@ -1,0 +1,8 @@
+{
+  "name": "HOSP Care Operations",
+  "short_name": "HOSP",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f8fa",
+  "theme_color": "#f7f8fa"
+}

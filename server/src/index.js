@@ -6,7 +6,12 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { randomUUID } from 'node:crypto';
 import { pool } from './db.js';
+import { getMailer } from './mailer.js';
+import { createRecoveryToken, createRecoveryUrl, hashRecoveryToken, isValidPassword, isValidRecoveryToken } from './password-recovery.js';
 import { ACCESS_MODULES, ACCESS_ROLES, ACCESS_ROLE_PROFILES, PATIENT_DATA_FIELDS, moduleForApiPath, permissionAction, seedFacilityRolePermissions } from './access.js';
+import { ALWAYS_ON, FACILITY_SERVICE_CATALOG, seedFacilityOperations } from './facility-profile.js';
+import { GHANA_REPORTING_METRICS, isValidReportingId, toDhis2Csv } from './reporting.js';
+import { PATIENT_SCOPES, isPatientInScope, patientScopeCondition } from './patient-scope.js';
 
 const app = express();
 app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173', credentials: true }));
@@ -19,7 +24,8 @@ app.use('/api', (req, res, next) => {
   if (!['GET','HEAD','OPTIONS'].includes(req.method)) {
     const origin = req.get('origin');
     const allowedOrigin = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
-    if (origin && origin !== allowedOrigin) return res.status(403).json({ error: 'Request origin is not allowed.' });
+    const sameOrigin = `${req.protocol}://${req.get('host')}`;
+    if (origin && origin !== allowedOrigin && origin !== sameOrigin) return res.status(403).json({ error: 'Request origin is not allowed.' });
   }
   next();
 });
@@ -27,6 +33,16 @@ app.use('/api', (req, res, next) => {
 function parseJsonArray(value) {
   if(Array.isArray(value))return value;
   try{return JSON.parse(value||'[]');}catch{return [];}
+}
+
+async function assignPatientToStaffUnits(connection,facilityId,patientId,userId,scope) {
+  if(!['DEPARTMENT','WARD','CHPS_ZONE','CARE_TEAM'].includes(scope))return;
+  await connection.query(`INSERT IGNORE INTO patient_work_unit_assignments
+    (facility_id,patient_id,work_unit_id,assigned_by)
+    SELECT sua.facility_id,?,sua.work_unit_id,? FROM staff_work_unit_assignments sua
+    JOIN facility_work_units wu ON wu.id=sua.work_unit_id AND wu.facility_id=sua.facility_id
+    WHERE sua.facility_id=? AND sua.user_id=? AND wu.unit_type=? AND wu.active=1`,
+  [patientId,userId,facilityId,userId,scope]);
 }
 
 function applyPatientFieldMask(value,visibleFields,path='') {
@@ -44,25 +60,34 @@ function applyPatientFieldMask(value,visibleFields,path='') {
   return visit(value);
 }
 
-function filterAssignedPatientRows(value,patientIds,patientNumbers,path='',facilityId=null) {
+function filterAssignedPatientRows(value,patientIds,patientNumbers,path='',facilityId=null,workUnitIds=null) {
   if(path.startsWith('/patients/')&&/\/history$/.test(path))return value;
+  if(path==='/beds'&&Array.isArray(value)){
+    return value.filter(row=>!workUnitIds||workUnitIds.has(Number(row.work_unit_id))).map(row=>{
+      const inScope=row.patient_id!=null?patientIds.has(Number(row.patient_id)):
+        row.patient_number!=null&&patientNumbers.has(String(row.patient_number));
+      return row.patient_id==null&&row.patient_number==null||inScope?row:
+        {...row,active_admission_id:null,patient_id:null,patient_number:null,patient_name:null};
+    });
+  }
   const assigned=(row)=>{
-    if(path==='/referrals'&&Number(row.to_facility_id)===Number(facilityId))return true;
+    if(path==='/referrals'&&Number(row.to_facility_id)===Number(facilityId)&&row.status==='SENT')return true;
     if(row.patient_id!=null)return patientIds.has(Number(row.patient_id));
     if(row.patient_number!=null)return patientNumbers.has(String(row.patient_number));
     if(path==='/patients'&&row.id!=null)return patientIds.has(Number(row.id));
     if(row.patient_name||row.given_name||row.family_name)return false;
+    if(/^\/(encounters|appointments|referrals|admissions|lab-orders|prescriptions|maternal|deliveries|immunisations|child-growth|nutrition|procedures|therapy|billing\/invoices)$/.test(path))return false;
     return true;
   };
-  if(Array.isArray(value))return value.filter(row=>!row||typeof row!=='object'||assigned(row)).map(row=>filterAssignedPatientRows(row,patientIds,patientNumbers,path,facilityId));
-  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,child])=>[key,filterAssignedPatientRows(child,patientIds,patientNumbers,path,facilityId)]));
+  if(Array.isArray(value))return value.filter(row=>!row||typeof row!=='object'||assigned(row)).map(row=>filterAssignedPatientRows(row,patientIds,patientNumbers,path,facilityId,workUnitIds));
+  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,child])=>[key,filterAssignedPatientRows(child,patientIds,patientNumbers,path,facilityId,workUnitIds)]));
   return value;
 }
 
 app.post('/api/auth/login', async (req, res, next) => {
   try {
     const [rows] = await pool.query(`SELECT u.id,u.display_name,u.email,u.password_hash,u.role,u.facility_id,
-      f.name AS facility_name,f.facility_type FROM users u JOIN facilities f ON f.id=u.facility_id
+      u.email_verified_at,u.session_version,u.must_change_password,f.name AS facility_name,f.facility_type FROM users u JOIN facilities f ON f.id=u.facility_id
       WHERE u.email=? AND u.active=1 LIMIT 1`, [String(req.body.email || '').trim().toLowerCase()]);
     if (!rows.length || !(await bcrypt.compare(String(req.body.password || ''), rows[0].password_hash))) {
       return res.status(401).json({ error: 'Email or password is incorrect.' });
@@ -70,38 +95,56 @@ app.post('/api/auth/login', async (req, res, next) => {
     if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) return res.status(503).json({ error: 'Set a secure JWT_SECRET in the server environment.' });
     const user = rows[0];
     const [permissionRows] = await pool.query('SELECT module_key,can_view,can_create,can_update,can_delete FROM facility_role_permissions WHERE facility_id=? AND role=?', [user.facility_id,user.role]);
+    const [serviceRows] = await pool.query('SELECT service_key FROM facility_services WHERE facility_id=? AND enabled=1', [user.facility_id]);
     const permissions = Object.fromEntries(permissionRows.map(row=>[row.module_key,{can_view:Boolean(row.can_view),can_create:Boolean(row.can_create),can_update:Boolean(row.can_update),can_delete:Boolean(row.can_delete)}]));
     const [[policyRow]] = await pool.query('SELECT patient_scope,visible_fields FROM facility_role_data_policies WHERE facility_id=? AND role=?',[user.facility_id,user.role]);
     const dataPolicy=policyRow?{patientScope:policyRow.patient_scope,visibleFields:parseJsonArray(policyRow.visible_fields)}:{patientScope:'FACILITY',visibleFields:[]};
-    const token = jwt.sign({ sub: user.id, facilityId: user.facility_id, role: user.role }, process.env.JWT_SECRET, { expiresIn: '8h' });
+    const token = jwt.sign({ sub: user.id, facilityId: user.facility_id, role: user.role, sessionVersion: user.session_version }, process.env.JWT_SECRET, { expiresIn: '8h' });
     res.cookie('hosp_token', token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8 * 60 * 60 * 1000 });
-    res.json({ id: user.id, displayName: user.display_name, email: user.email, role: user.role, facilityId: user.facility_id, facilityName: user.facility_name, facilityType: user.facility_type, permissions, dataPolicy });
+    res.json({ id: user.id, displayName: user.display_name, email: user.email, emailVerified: Boolean(user.email_verified_at), mustChangePassword:Boolean(user.must_change_password), role: user.role, facilityId: user.facility_id, facilityName: user.facility_name, facilityType: user.facility_type, permissions, dataPolicy, enabledServices: [...ALWAYS_ON, ...serviceRows.map(row=>row.service_key)] });
   } catch (error) {
-    if(error.code==='ER_NO_SUCH_TABLE'&&/facility_role_permissions|facility_role_data_policies|patient_user_assignments/.test(error.message))return res.status(503).json({error:'The HOSP database schema is missing access-control tables. Back up the database, then run npm run db:init from the project folder.'});
+    if(error.code==='ER_NO_SUCH_TABLE'&&/facility_role_permissions|facility_role_data_policies|patient_user_assignments|facility_services/.test(error.message))return res.status(503).json({error:'The HOSP database schema is missing access-control or facility-profile tables. Back up the database, then run npm run db:init from the project folder.'});
     next(error);
   }
 });
 
 app.use('/api', async (req, res, next) => {
   if (req.path === '/health' || req.path === '/auth/login') return next();
+  if (['/auth/password-reset/request','/auth/password-reset/complete','/auth/email-verification/complete'].includes(req.path)) return next();
   try {
     const token = req.cookies.hosp_token;
     if (!token || !process.env.JWT_SECRET) return res.status(401).json({ error: 'Sign in to continue.' });
     const claims = jwt.verify(token, process.env.JWT_SECRET);
-    const [users] = await pool.query('SELECT id,facility_id,role,display_name FROM users WHERE id=? AND active=1 LIMIT 1', [claims.sub]);
+    const [users] = await pool.query('SELECT id,facility_id,role,display_name,session_version,must_change_password FROM users WHERE id=? AND active=1 LIMIT 1', [claims.sub]);
     if (!users.length) return res.status(401).json({ error: 'This account is no longer active.' });
+    if (Number(claims.sessionVersion) !== Number(users[0].session_version)) return res.status(401).json({ error: 'Your password changed and this session is no longer valid. Sign in again.' });
     req.authUser = users[0];
+    if(req.authUser.must_change_password&&!['/auth/change-password','/auth/me','/auth/logout'].includes(req.path)){
+      return res.status(403).json({error:'Change your temporary password before using the workspace.'});
+    }
     const [permissionRows] = await pool.query('SELECT module_key,can_view,can_create,can_update,can_delete FROM facility_role_permissions WHERE facility_id=? AND role=?', [req.authUser.facility_id,req.authUser.role]);
     req.authUser.permissions = Object.fromEntries(permissionRows.map(row=>[row.module_key,{can_view:Boolean(row.can_view),can_create:Boolean(row.can_create),can_update:Boolean(row.can_update),can_delete:Boolean(row.can_delete)}]));
+    const [serviceRows] = await pool.query('SELECT service_key FROM facility_services WHERE facility_id=? AND enabled=1', [req.authUser.facility_id]);
+    req.authUser.enabledServices = new Set([...ALWAYS_ON, ...serviceRows.map(row=>row.service_key)]);
     const [[policyRow]] = await pool.query('SELECT patient_scope,visible_fields FROM facility_role_data_policies WHERE facility_id=? AND role=?',[req.authUser.facility_id,req.authUser.role]);
     const privileged=['SYSTEM_ADMIN','FACILITY_ADMIN'].includes(req.authUser.role);
     req.authUser.dataPolicy=privileged?{patientScope:'FACILITY',visibleFields:PATIENT_DATA_FIELDS.map(field=>field.key)}:
       policyRow?{patientScope:policyRow.patient_scope,visibleFields:parseJsonArray(policyRow.visible_fields)}:{patientScope:'FACILITY',visibleFields:[]};
-    if(req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'){
-      const [assignments]=await pool.query(`SELECT a.patient_id,p.patient_number FROM patient_user_assignments a
-        JOIN patients p ON p.id=a.patient_id WHERE a.facility_id=? AND a.user_id=?`,[req.authUser.facility_id,req.authUser.id]);
-      req.authUser.assignedPatientIds=new Set(assignments.map(row=>Number(row.patient_id)));
-      req.authUser.assignedPatientNumbers=new Set(assignments.map(row=>row.patient_number));
+    if(req.authUser.dataPolicy.patientScope!=='FACILITY'){
+      const scope=patientScopeCondition(req.authUser.dataPolicy.patientScope,'p.id','pf.facility_id',req.authUser.id);
+      const [patients]=await pool.query(`SELECT DISTINCT p.id,p.patient_number
+        FROM patient_facilities pf JOIN patients p ON p.id=pf.patient_id
+        WHERE pf.facility_id=? AND p.archived_at IS NULL AND (${scope.sql})`,
+      [req.authUser.facility_id,...scope.params]);
+      req.authUser.patientScopeIds=new Set(patients.map(row=>Number(row.id)));
+      req.authUser.patientScopeNumbers=new Set(patients.map(row=>row.patient_number));
+      if(['DEPARTMENT','WARD','CHPS_ZONE','CARE_TEAM'].includes(req.authUser.dataPolicy.patientScope)){
+        const [units]=await pool.query(`SELECT wu.id FROM facility_work_units wu
+          JOIN staff_work_unit_assignments sua ON sua.work_unit_id=wu.id AND sua.facility_id=wu.facility_id
+          WHERE wu.facility_id=? AND sua.user_id=? AND wu.unit_type=? AND wu.active=1`,
+        [req.authUser.facility_id,req.authUser.id,req.authUser.dataPolicy.patientScope]);
+        req.authUser.patientScopeWorkUnitIds=new Set(units.map(row=>Number(row.id)));
+      }
     }
     const moduleKey = moduleForApiPath(req.path);
     const requiredAction = permissionAction(req.method,req.path);
@@ -120,6 +163,9 @@ app.use('/api', async (req, res, next) => {
     if (moduleKey && requiredAction && !['SYSTEM_ADMIN','FACILITY_ADMIN'].includes(req.authUser.role) && !req.authUser.permissions[moduleKey]?.[requiredAction]) {
       return res.status(403).json({ error: 'Your facility administrator has not granted access to this module action.' });
     }
+    if (moduleKey && !ALWAYS_ON.includes(moduleKey) && !req.authUser.enabledServices.has(moduleKey)) {
+      return res.status(403).json({ error: 'This service is not enabled for your facility.' });
+    }
     // A user's facility comes from their active account, never from request data.
     // Referral destination is the one intentional cross-facility identifier; the
     // referral payload itself is controlled by the dedicated referral workflow.
@@ -134,13 +180,14 @@ app.use('/api', async (req, res, next) => {
     for (const patientId of bodyPatientIds) {
       const [links] = await pool.query('SELECT 1 FROM patient_facilities WHERE patient_id=? AND facility_id=? LIMIT 1', [patientId, req.authUser.facility_id]);
       if (!links.length) return res.status(404).json({ error: 'Patient is not registered at your facility.' });
-      if(req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'&&!req.authUser.assignedPatientIds.has(Number(patientId)))return res.status(404).json({error:'Patient is not available in your assigned caseload.'});
+      if(!isPatientInScope(patientId,req.authUser.patientScopeIds))return res.status(404).json({error:'Patient is not available in your assigned care scope.'});
     }
     let linkedPatientId=req.body?.patientId||req.body?.patient_id||null;
     if(req.body?.encounterId){
       const [[encounter]]=await pool.query('SELECT patient_id FROM encounters WHERE id=? AND facility_id=?',[req.body.encounterId,req.authUser.facility_id]);
       if(!encounter)return res.status(404).json({error:'Visit is not available at your facility.'});
       linkedPatientId=encounter.patient_id;
+      if(!isPatientInScope(linkedPatientId,req.authUser.patientScopeIds))return res.status(404).json({error:'Visit is not available in your assigned care scope.'});
     }
     const patientPath=req.path.match(/^\/(?:patients|patient-safety)\/(\d+)(?:\/|$)/);
     if(patientPath){
@@ -164,16 +211,16 @@ app.use('/api', async (req, res, next) => {
       else if(resource==='billing/invoices')query=['SELECT patient_id FROM invoices WHERE id=? AND facility_id=?',[id,req.authUser.facility_id]];
       if(query){const [[record]]=await pool.query(query[0],query[1]);if(!record)return res.status(404).json({error:'Record is not available at your facility.'});linkedPatientId=record.patient_id||linkedPatientId;}
     }
-    if(req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'&&linkedPatientId&&!req.authUser.assignedPatientIds.has(Number(linkedPatientId))){
+    if(linkedPatientId&&!isPatientInScope(linkedPatientId,req.authUser.patientScopeIds)){
       const receivingReferralAcceptance=routeMatch?.[1]==='referrals'&&req.method==='PATCH'&&req.body?.status==='ACCEPTED';
-      if(!receivingReferralAcceptance)return res.status(404).json({error:'Patient is not available in your assigned caseload.'});
+      if(!receivingReferralAcceptance)return res.status(404).json({error:'Patient is not available in your assigned care scope.'});
     }
     const originalJson = res.json.bind(res);
     res.json = (payload) => {
       const auditableReads = new Set(['patients','visits','clinical_records','medication_safety','appointments','referrals','admissions','laboratory','procedures','therapy','prescriptions','pharmacy','billing','maternal_child','community_care']);
       const shouldAudit = res.statusCode < 400 && (
         !['GET', 'HEAD', 'OPTIONS'].includes(req.method) ||
-        (['GET','HEAD'].includes(req.method) && auditableReads.has(moduleKey))
+        (['GET','HEAD'].includes(req.method) && (auditableReads.has(moduleKey)||req.path==='/admin/patient-access'))
       );
       if (shouldAudit) {
         const parts = req.path.split('/').filter(Boolean);
@@ -185,8 +232,8 @@ app.use('/api', async (req, res, next) => {
       }
       let output=payload;
       if(['GET','HEAD'].includes(req.method)){
-        if(req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'){
-          output=filterAssignedPatientRows(output,req.authUser.assignedPatientIds,req.authUser.assignedPatientNumbers,req.path,req.authUser.facility_id);
+        if(req.authUser.patientScopeIds){
+          output=filterAssignedPatientRows(output,req.authUser.patientScopeIds,req.authUser.patientScopeNumbers,req.path,req.authUser.facility_id,req.authUser.patientScopeWorkUnitIds);
         }
       }
       output=applyPatientFieldMask(output,req.authUser.dataPolicy.visibleFields,req.path);
@@ -195,17 +242,17 @@ app.use('/api', async (req, res, next) => {
     next();
   } catch (error) {
     if (['JsonWebTokenError','TokenExpiredError','NotBeforeError'].includes(error.name)) return res.status(401).json({ error: 'Your session has expired. Sign in again.' });
-    if(error.code==='ER_NO_SUCH_TABLE'&&/facility_role_permissions|facility_role_data_policies|patient_user_assignments/.test(error.message))return res.status(503).json({error:'The HOSP access-control schema is out of date. Back up the database, then run npm run db:init from the project folder.'});
+    if(error.code==='ER_NO_SUCH_TABLE'&&/facility_role_permissions|facility_role_data_policies|patient_user_assignments|facility_work_units|staff_work_unit_assignments|patient_work_unit_assignments|facility_services/.test(error.message))return res.status(503).json({error:'The HOSP access-control or facility-profile schema is out of date. Back up the database, then run npm run db:init from the project folder.'});
     next(error);
   }
 });
 
 app.get('/api/auth/me', async (req, res, next) => {
   try {
-    const [rows] = await pool.query(`SELECT u.id,u.display_name AS displayName,u.email,u.role,u.facility_id AS facilityId,
+    const [rows] = await pool.query(`SELECT u.id,u.display_name AS displayName,u.email,(u.email_verified_at IS NOT NULL) AS emailVerified,u.must_change_password AS mustChangePassword,u.role,u.facility_id AS facilityId,
       f.name AS facilityName,f.facility_type AS facilityType FROM users u JOIN facilities f ON f.id=u.facility_id WHERE u.id=?`, [req.authUser.id]);
     if (!rows.length) return res.status(401).json({ error: 'Account not found.' });
-    res.json({ ...rows[0], permissions: req.authUser.permissions, dataPolicy:req.authUser.dataPolicy });
+    res.json({ ...rows[0], emailVerified:Boolean(rows[0].emailVerified), mustChangePassword:Boolean(rows[0].mustChangePassword), permissions: req.authUser.permissions, dataPolicy:req.authUser.dataPolicy, enabledServices:[...req.authUser.enabledServices] });
   } catch (error) { next(error); }
 });
 
@@ -218,6 +265,220 @@ const allowRoles = (...roles) => (req, res, next) => {
   if (!req.path.startsWith('/admin/') && moduleKey && action && req.authUser?.permissions?.[moduleKey]?.[action]) return next();
   return res.status(403).json({ error: 'Your staff role does not have permission for this action.' });
 };
+
+function recoveryOrigin(req) {
+  if(process.env.NODE_ENV==='production')return process.env.PUBLIC_CLIENT_ORIGIN||process.env.CLIENT_ORIGIN||'http://localhost:5173';
+  return req.get('origin')||process.env.PUBLIC_CLIENT_ORIGIN||process.env.CLIENT_ORIGIN||'http://localhost:5173';
+}
+
+async function createRecoveryRecord(connection, userId, purpose, expiryMinutes) {
+  const [[count]] = await connection.query(`SELECT COUNT(*) AS total FROM auth_recovery_tokens
+    WHERE user_id=? AND purpose=? AND created_at>=DATE_SUB(NOW(), INTERVAL 1 HOUR)`, [userId,purpose]);
+  if (Number(count.total) >= 3) return null;
+  const token = createRecoveryToken();
+  await connection.query(`UPDATE auth_recovery_tokens SET used_at=COALESCE(used_at,CURRENT_TIMESTAMP)
+    WHERE user_id=? AND purpose=? AND used_at IS NULL`, [userId,purpose]);
+  await connection.query('INSERT INTO auth_recovery_tokens (user_id,purpose,token_hash,expires_at) VALUES (?,?,?,?)',
+    [userId,purpose,hashRecoveryToken(token),new Date(Date.now()+expiryMinutes*60*1000)]);
+  return token;
+}
+
+async function writeRecoveryAudit(connection, userId, facilityId, action, entityId = userId) {
+  await connection.query('INSERT INTO audit_events (user_id,facility_id,action,entity_type,entity_id) VALUES (?,?,?,?,?)',
+    [userId,facilityId,action,'user',entityId]);
+}
+
+function configuredMailer() {
+  return getMailer();
+}
+
+app.post('/api/auth/password-reset/request', async (req, res, next) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  let mailer;
+  try {
+    mailer = configuredMailer();
+    if (!mailer) return res.status(503).json({ error: 'Email recovery is not configured. Contact your facility administrator for a one-time reset link.' });
+    if (!email || email.length > 190) return res.status(202).json({ status:'If the account is eligible, recovery instructions will be sent.' });
+    const connection = await pool.getConnection();
+    let user;
+    let token;
+    try {
+      await connection.beginTransaction();
+      const [users] = await connection.query(`SELECT id,email,facility_id,email_verified_at FROM users
+        WHERE email=? AND active=1 LIMIT 1 FOR UPDATE`, [email]);
+      user = users[0];
+      if (user?.email_verified_at) token = await createRecoveryRecord(connection,user.id,'PASSWORD_RESET',30);
+      if (token) await writeRecoveryAudit(connection,null,user.facility_id,'PASSWORD_RESET_REQUESTED',user.id);
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+    if (user?.email_verified_at && token) {
+      const url = createRecoveryUrl(recoveryOrigin(req),token,'resetToken');
+      try {
+        await mailer.sendPasswordReset(user.email,url);
+      } catch (error) {
+        await pool.query(`UPDATE auth_recovery_tokens SET used_at=CURRENT_TIMESTAMP
+          WHERE token_hash=? AND used_at IS NULL`, [hashRecoveryToken(token)]);
+        throw error;
+      }
+    }
+    res.status(202).json({ status:'If the account is eligible, recovery instructions will be sent.' });
+  } catch (error) {
+    if(error.code==='SMTP_CONFIG_INVALID')return res.status(503).json({error:error.message});
+    next(error);
+  }
+});
+
+app.post('/api/auth/password-reset/complete', async (req, res, next) => {
+  const { token, newPassword } = req.body;
+  if (!isValidRecoveryToken(token) || !isValidPassword(newPassword)) {
+    return res.status(400).json({ error:'The reset link is invalid or expired, or the new password must be 12–72 characters and no more than 72 UTF-8 bytes.' });
+  }
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.query(`SELECT t.id,t.user_id,u.facility_id FROM auth_recovery_tokens t
+      JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.purpose='PASSWORD_RESET'
+      AND t.used_at IS NULL AND t.expires_at>NOW() AND u.active=1 LIMIT 1 FOR UPDATE`, [hashRecoveryToken(token)]);
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(400).json({ error:'The reset link is invalid or expired. Request a new one.' });
+    }
+    const recovery = rows[0];
+    const passwordHash = await bcrypt.hash(newPassword,12);
+    await connection.query(`UPDATE users SET password_hash=?,password_changed_at=CURRENT_TIMESTAMP,
+      must_change_password=FALSE,session_version=session_version+1 WHERE id=?`, [passwordHash,recovery.user_id]);
+    await connection.query(`UPDATE auth_recovery_tokens SET used_at=CURRENT_TIMESTAMP
+      WHERE user_id=? AND used_at IS NULL`, [recovery.user_id]);
+    await writeRecoveryAudit(connection,recovery.user_id,recovery.facility_id,'PASSWORD_RESET_COMPLETED');
+    await connection.commit();
+    res.json({ status:'Password reset. Sign in with your new password.' });
+  } catch (error) {
+    await connection.rollback();
+    next(error);
+  } finally { connection.release(); }
+});
+
+app.post('/api/auth/email-verification/complete', async (req, res, next) => {
+  const token = req.body.token;
+  if (!isValidRecoveryToken(token)) return res.status(400).json({ error:'The verification link is invalid or expired.' });
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.query(`SELECT t.id,t.user_id,u.facility_id FROM auth_recovery_tokens t
+      JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.purpose='EMAIL_VERIFICATION'
+      AND t.used_at IS NULL AND t.expires_at>NOW() AND u.active=1 LIMIT 1 FOR UPDATE`, [hashRecoveryToken(token)]);
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(400).json({ error:'The verification link is invalid or expired. Request a new one.' });
+    }
+    const verification = rows[0];
+    await connection.query('UPDATE users SET email_verified_at=COALESCE(email_verified_at,CURRENT_TIMESTAMP) WHERE id=?',[verification.user_id]);
+    await connection.query('UPDATE auth_recovery_tokens SET used_at=CURRENT_TIMESTAMP WHERE id=?',[verification.id]);
+    await writeRecoveryAudit(connection,verification.user_id,verification.facility_id,'EMAIL_VERIFIED');
+    await connection.commit();
+    res.json({ status:'Email address verified.' });
+  } catch (error) {
+    await connection.rollback();
+    next(error);
+  } finally { connection.release(); }
+});
+
+app.post('/api/auth/email-verification/request', async (req, res, next) => {
+  let mailer;
+  try {
+    mailer = configuredMailer();
+    if (!mailer) return res.status(503).json({ error:'Email verification is not configured. Contact your facility administrator.' });
+    const connection = await pool.getConnection();
+    let user;
+    let token;
+    try {
+      await connection.beginTransaction();
+      const [users] = await connection.query('SELECT id,email,facility_id,email_verified_at FROM users WHERE id=? AND active=1 FOR UPDATE',[req.authUser.id]);
+      user=users[0];
+      if (!user) {
+        await connection.rollback();
+        return res.status(404).json({ error:'Account not found.' });
+      }
+      if (!user.email_verified_at) token=await createRecoveryRecord(connection,user.id,'EMAIL_VERIFICATION',24*60);
+      if (token) await writeRecoveryAudit(connection,user.id,user.facility_id,'EMAIL_VERIFICATION_REQUESTED');
+      await connection.commit();
+    } catch(error) {
+      await connection.rollback();
+      throw error;
+    } finally { connection.release(); }
+    if (user.email_verified_at) return res.json({ status:'Email address is already verified.', emailVerified:true });
+    if (!token) return res.status(429).json({ error:'Too many verification requests. Try again later.' });
+    const url=createRecoveryUrl(recoveryOrigin(req),token,'verifyEmailToken');
+    try {
+      await mailer.sendEmailVerification(user.email,url);
+    } catch(error) {
+      await pool.query('UPDATE auth_recovery_tokens SET used_at=CURRENT_TIMESTAMP WHERE token_hash=? AND used_at IS NULL',[hashRecoveryToken(token)]);
+      throw error;
+    }
+    res.json({ status:'Verification link sent to your account email.', emailVerified:false });
+  } catch(error) {
+    if(error.code==='SMTP_CONFIG_INVALID')return res.status(503).json({error:error.message});
+    next(error);
+  }
+});
+
+app.post('/api/auth/change-password', async (req,res,next) => {
+  const { currentPassword,newPassword }=req.body;
+  if(!isValidPassword(newPassword))return res.status(400).json({error:'New password must be 12–72 characters and no more than 72 UTF-8 bytes.'});
+  const connection=await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[user]]=await connection.query('SELECT id,facility_id,role,password_hash,session_version FROM users WHERE id=? AND active=1 FOR UPDATE',[req.authUser.id]);
+    if(!user||!(await bcrypt.compare(String(currentPassword||''),user.password_hash))){
+      await connection.rollback();
+      return res.status(400).json({error:'Current password is incorrect.'});
+    }
+    if(await bcrypt.compare(newPassword,user.password_hash)){
+      await connection.rollback();
+      return res.status(400).json({error:'Choose a password different from your current password.'});
+    }
+    const passwordHash=await bcrypt.hash(newPassword,12);
+    const newSessionVersion=Number(user.session_version)+1;
+    await connection.query(`UPDATE users SET password_hash=?,password_changed_at=CURRENT_TIMESTAMP,
+      must_change_password=FALSE,session_version=? WHERE id=?`,[passwordHash,newSessionVersion,user.id]);
+    await connection.query('UPDATE auth_recovery_tokens SET used_at=CURRENT_TIMESTAMP WHERE user_id=? AND used_at IS NULL',[user.id]);
+    await writeRecoveryAudit(connection,user.id,user.facility_id,'PASSWORD_CHANGED');
+    await connection.commit();
+    const token=jwt.sign({sub:user.id,facilityId:user.facility_id,role:user.role,sessionVersion:newSessionVersion},process.env.JWT_SECRET,{expiresIn:'8h'});
+    res.cookie('hosp_token',token,{httpOnly:true,sameSite:'lax',secure:process.env.NODE_ENV==='production',maxAge:8*60*60*1000});
+    res.json({status:'Password changed. Other active sessions have been signed out.'});
+  } catch(error) {
+    await connection.rollback();
+    next(error);
+  } finally { connection.release(); }
+});
+
+app.post('/api/admin/users/:id/password-reset',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+  const userId=Number(req.params.id);
+  if(!Number.isSafeInteger(userId)||userId<=0||userId===Number(req.authUser.id))return res.status(400).json({error:'Select another staff account to reset.'});
+  const connection=await pool.getConnection();
+  try{
+    await connection.beginTransaction();
+    const [users]=await connection.query(`SELECT id,facility_id FROM users
+      WHERE id=? AND facility_id=? AND active=1 LIMIT 1 FOR UPDATE`,[userId,req.authUser.facility_id]);
+    if(!users.length){await connection.rollback();return res.status(404).json({error:'Active staff account not found at your facility.'});}
+    const user=users[0];
+    const token=await createRecoveryRecord(connection,user.id,'PASSWORD_RESET',30);
+    if(!token){await connection.rollback();return res.status(429).json({error:'Too many reset links were issued for this account. Try again later.'});}
+    await writeRecoveryAudit(connection,req.authUser.id,user.facility_id,'PASSWORD_RESET_ISSUED',user.id);
+    await connection.commit();
+    res.json({
+      resetUrl:createRecoveryUrl(recoveryOrigin(req),token,'resetToken'),
+      expiresAt:new Date(Date.now()+30*60*1000).toISOString()
+    });
+  }catch(error){await connection.rollback();next(error);}
+  finally{connection.release();}
+});
 
 async function debitMedicineLots(connection, medicineId, amount, movementType, referenceNote, destinationWard = null) {
   const [lots] = await connection.query(`SELECT id,lot_number,expiry_date,quantity_on_hand FROM medicine_lots
@@ -244,20 +505,28 @@ async function debitMedicineLots(connection, medicineId, amount, movementType, r
 app.get('/api/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
-    const requiredTables=['facility_role_permissions','facility_role_data_policies','patient_user_assignments','patient_allergies','patient_identity_reviews','schema_migrations'];
+    const requiredTables=['facility_role_permissions','facility_role_data_policies','patient_user_assignments','patient_allergies','patient_identity_reviews','facility_services','service_prices','facility_reporting_mappings','facility_work_units','staff_work_unit_assignments','patient_work_unit_assignments','beds','auth_recovery_tokens','schema_migrations'];
     const [present]=await pool.query(`SELECT table_name AS table_name FROM information_schema.tables WHERE table_schema=? AND table_name IN (${requiredTables.map(()=>'?').join(',')})`,[process.env.DB_NAME||'hosp_ghana',...requiredTables]);
     const existing=new Set(present.map(row=>row.table_name));
     const missingTables=requiredTables.filter(name=>!existing.has(name));
     if(missingTables.length)return res.status(503).json({status:'degraded',database:'connected',schema:'outdated',missingTables,action:'Back up the database, then run npm run db:init.'});
-    const requiredMigrations=['001_tenant_integrity','002_lab_workflow'];
+    const requiredMigrations=['001_tenant_integrity','002_lab_workflow','003_scoped_access_sessions','004_facility_profiles','005_offline_reporting','006_password_recovery'];
     const [migrationRows]=await pool.query(`SELECT version FROM schema_migrations WHERE version IN (${requiredMigrations.map(()=>'?').join(',')})`,requiredMigrations);
     const applied=new Set(migrationRows.map(row=>row.version));
     const missingMigrations=requiredMigrations.filter(version=>!applied.has(version));
-    const [labColumns]=await pool.query(`SELECT column_name FROM information_schema.columns WHERE table_schema=? AND table_name='lab_orders'
+    const [labColumns]=await pool.query(`SELECT column_name AS column_name FROM information_schema.columns WHERE table_schema=? AND table_name='lab_orders'
       AND column_name IN ('specimen_barcode','collected_at','verified_at','is_critical','critical_acknowledged_at')`,[process.env.DB_NAME||'hosp_ghana']);
     const presentLabColumns=new Set(labColumns.map(row=>row.column_name));
     const missingLabColumns=['specimen_barcode','collected_at','verified_at','is_critical','critical_acknowledged_at'].filter(name=>!presentLabColumns.has(name));
-    if(missingTables.length||missingMigrations.length||missingLabColumns.length)return res.status(503).json({status:'degraded',database:'connected',schema:'outdated',missingTables,missingMigrations,missingColumns:missingLabColumns,action:'Back up the database, then run npm run db:init.'});
+    const [workflowColumns]=await pool.query(`SELECT CONCAT(table_name,'.',column_name) AS column_key FROM information_schema.columns WHERE table_schema=?
+      AND ((table_name='facilities' AND column_name='dhims_org_unit_id') OR (table_name='patients' AND column_name='client_mutation_id') OR (table_name='encounters' AND column_name='client_mutation_id'))`,[process.env.DB_NAME||'hosp_ghana']);
+    const presentWorkflowColumns=new Set(workflowColumns.map(row=>row.column_key));
+    const missingWorkflowColumns=['facilities.dhims_org_unit_id','patients.client_mutation_id','encounters.client_mutation_id'].filter(name=>!presentWorkflowColumns.has(name));
+    const [recoveryColumns]=await pool.query(`SELECT column_name AS column_name FROM information_schema.columns
+      WHERE table_schema=? AND table_name='users' AND column_name IN ('email_verified_at','session_version','must_change_password','password_changed_at')`,[process.env.DB_NAME||'hosp_ghana']);
+    const presentRecoveryColumns=new Set(recoveryColumns.map(row=>row.column_name));
+    const missingRecoveryColumns=['email_verified_at','session_version','must_change_password','password_changed_at'].filter(name=>!presentRecoveryColumns.has(name));
+    if(missingTables.length||missingMigrations.length||missingLabColumns.length||missingWorkflowColumns.length||missingRecoveryColumns.length)return res.status(503).json({status:'degraded',database:'connected',schema:'outdated',missingTables,missingMigrations,missingColumns:[...missingLabColumns,...missingWorkflowColumns,...missingRecoveryColumns.map(name=>`users.${name}`)],action:'Back up the database, then run npm run db:init.'});
     res.json({ status: 'ok', database: 'connected', schema:'ready' });
   } catch {
     res.status(503).json({ status: 'degraded', database: 'unavailable' });
@@ -284,15 +553,17 @@ app.get('/api/dashboard', async (req, res, next) => {
     const canSeePatients = privileged || req.authUser.permissions?.patients?.can_view;
     const canSeeVisits = privileged || req.authUser.permissions?.visits?.can_view;
     const canSeePharmacy = privileged || req.authUser.permissions?.pharmacy?.can_view;
-    const assignedScope=req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS';
+    const patientScope=patientScopeCondition(req.authUser.dataPolicy.patientScope,'p.id','pf.facility_id',req.authUser.id);
+    const encounterScope=patientScopeCondition(req.authUser.dataPolicy.patientScope,'e.patient_id','e.facility_id',req.authUser.id);
     let patients={total:0}, visits={total:0}, waiting={total:0}, statusRows=[];
-    if(canSeePatients)[[patients]]=await pool.query(assignedScope?`SELECT COUNT(DISTINCT p.id) AS total FROM patient_facilities pf JOIN patients p ON p.id=pf.patient_id JOIN patient_user_assignments a ON a.patient_id=p.id AND a.facility_id=pf.facility_id WHERE p.archived_at IS NULL AND pf.facility_id=? AND a.user_id=?`:'SELECT COUNT(*) AS total FROM patient_facilities pf JOIN patients p ON p.id=pf.patient_id WHERE p.archived_at IS NULL AND pf.facility_id=?',assignedScope?[facilityId,req.authUser.id]:[facilityId]);
+    if(canSeePatients)[[patients]]=await pool.query(`SELECT COUNT(DISTINCT p.id) AS total
+      FROM patient_facilities pf JOIN patients p ON p.id=pf.patient_id
+      WHERE p.archived_at IS NULL AND pf.facility_id=? AND (${patientScope.sql})`,
+    [facilityId,...patientScope.params]);
     if(canSeeVisits){
-      const assignedClause=assignedScope?' AND patient_id IN (SELECT patient_id FROM patient_user_assignments WHERE facility_id=? AND user_id=?)':'';
-      const scopeParams=assignedScope?[facilityId,req.authUser.id]:[];
-      [[visits]]=await pool.query(`SELECT COUNT(*) AS total FROM encounters WHERE facility_id=? AND encounter_type = 'OPD' AND DATE(started_at) = UTC_DATE()${assignedClause}`, [facilityId,...scopeParams]);
-      [[waiting]]=await pool.query(`SELECT COUNT(*) AS total FROM encounters WHERE facility_id=? AND encounter_type = 'OPD' AND status IN ('REGISTERED','TRIAGE') AND DATE(started_at) = UTC_DATE()${assignedClause}`, [facilityId,...scopeParams]);
-      [statusRows]=await pool.query(`SELECT status, COUNT(*) AS total FROM encounters WHERE facility_id=? AND encounter_type='OPD' AND DATE(started_at)=UTC_DATE()${assignedClause} GROUP BY status`, [facilityId,...scopeParams]);
+      [[visits]]=await pool.query(`SELECT COUNT(*) AS total FROM encounters e WHERE e.facility_id=? AND e.encounter_type = 'OPD' AND DATE(e.started_at) = UTC_DATE() AND (${encounterScope.sql})`, [facilityId,...encounterScope.params]);
+      [[waiting]]=await pool.query(`SELECT COUNT(*) AS total FROM encounters e WHERE e.facility_id=? AND e.encounter_type = 'OPD' AND e.status IN ('REGISTERED','TRIAGE') AND DATE(e.started_at) = UTC_DATE() AND (${encounterScope.sql})`, [facilityId,...encounterScope.params]);
+      [statusRows]=await pool.query(`SELECT e.status, COUNT(*) AS total FROM encounters e WHERE e.facility_id=? AND e.encounter_type='OPD' AND DATE(e.started_at)=UTC_DATE() AND (${encounterScope.sql}) GROUP BY e.status`, [facilityId,...encounterScope.params]);
     }
     let lowStock={total:0};
     if(canSeePharmacy){[[lowStock]]=await pool.query(`SELECT COUNT(*) AS total FROM medicines m WHERE m.facility_id=? AND m.active=1 AND
@@ -302,7 +573,7 @@ app.get('/api/dashboard', async (req, res, next) => {
     if(canSeePatients && canSeeVisits){[recent]=await pool.query(`SELECT e.id, e.started_at, e.status, p.patient_number,
       CONCAT_WS(' ', p.given_name, p.family_name) AS patient_name, e.reason
       FROM encounters e JOIN patients p ON p.id = e.patient_id
-      WHERE e.facility_id=? AND e.encounter_type = 'OPD' ORDER BY e.started_at DESC LIMIT 7`, [facilityId]);}
+      WHERE e.facility_id=? AND e.encounter_type = 'OPD' AND (${encounterScope.sql}) ORDER BY e.started_at DESC LIMIT 7`, [facilityId,...encounterScope.params]);}
     res.json({ patients: patients.total, visitsToday: visits.total, waiting: waiting.total, lowStock: lowStock.total, statusCounts, recent,
       visibility:{patients:canSeePatients,visits:canSeeVisits,pharmacy:canSeePharmacy,patientNames:canSeePatients&&canSeeVisits} });
   } catch (error) { next(error); }
@@ -323,12 +594,25 @@ app.get('/api/patients', async (req, res, next) => {
 
 app.post('/api/patients', allowRoles('FACILITY_ADMIN','RECORDS_OFFICER','NURSE_MIDWIFE'), async (req, res, next) => {
   const { givenName, familyName, otherNames, sex, dateOfBirth, phone, community, district, nhisNumber, nationalId, emergencyContactName, emergencyContactPhone } = req.body;
+  const clientMutationId = req.get('Idempotency-Key') || null;
   if (!givenName?.trim() || !familyName?.trim() || !['F', 'M', 'X', 'U'].includes(sex)) {
     return res.status(400).json({ error: 'Given name, family name, and a valid sex value are required.' });
+  }
+  if (clientMutationId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientMutationId)) {
+    return res.status(400).json({ error: 'Idempotency-Key must be a UUID.' });
   }
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
+    if (clientMutationId) {
+      const [[existing]] = await connection.query(`SELECT p.id,p.patient_number,p.given_name,p.family_name
+        FROM patients p JOIN patient_facilities pf ON pf.patient_id=p.id
+        WHERE p.client_mutation_id=? AND pf.facility_id=? FOR UPDATE`, [clientMutationId,req.authUser.facility_id]);
+      if (existing) {
+        await connection.commit();
+        return res.status(200).json({ id: existing.id, patientNumber: existing.patient_number, givenName: existing.given_name, familyName: existing.family_name, replayed: true });
+      }
+    }
     const duplicateTerms=[];const duplicateValues=[];
     if(nationalId?.trim()){duplicateTerms.push('LOWER(TRIM(p.national_id))=LOWER(?)');duplicateValues.push(nationalId.trim());}
     if(nhisNumber?.trim()){duplicateTerms.push('LOWER(TRIM(p.nhis_number))=LOWER(?)');duplicateValues.push(nhisNumber.trim());}
@@ -353,9 +637,8 @@ app.post('/api/patients', allowRoles('FACILITY_ADMIN','RECORDS_OFFICER','NURSE_M
     const canOverrideDuplicate=['FACILITY_ADMIN','RECORDS_OFFICER'].includes(req.authUser.role);
     const visiblePatientFields=new Set(req.authUser.dataPolicy.visibleFields||[]);
     const canReviewCandidate=canViewPatients&&(req.authUser.role==='FACILITY_ADMIN'||(visiblePatientFields.has('patient_name')&&visiblePatientFields.has('patient_number')));
-    const assignedDuplicates=req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'
-      ?duplicateRows.filter(row=>req.authUser.assignedPatientIds.has(Number(row.id))):duplicateRows;
-    const hasRestrictedDuplicate=duplicateCount!==assignedDuplicates.length;
+    const assignedDuplicates=duplicateRows.filter(row=>isPatientInScope(row.id,req.authUser.patientScopeIds));
+    const hasRestrictedDuplicate=req.authUser.patientScopeIds!==undefined&&duplicateCount>assignedDuplicates.length;
     const duplicateOverrideReason=String(req.body.duplicateOverrideReason||'').trim();
     if(duplicateOverrideReason.length>500){await connection.rollback();return res.status(400).json({error:'Duplicate review rationale must be 500 characters or fewer.'});}
     const overrideAllowed=canReviewCandidate&&!hasRestrictedDuplicate&&canOverrideDuplicate;
@@ -369,11 +652,12 @@ app.post('/api/patients', allowRoles('FACILITY_ADMIN','RECORDS_OFFICER','NURSE_M
     }
     const patientNumber = `GH-${new Date().getUTCFullYear()}-${randomUUID().slice(0, 8).toUpperCase()}`;
     const [result] = await connection.query(`INSERT INTO patients
-      (patient_number,given_name,family_name,other_names,sex,date_of_birth,phone,community,district,nhis_number,national_id,emergency_contact_name,emergency_contact_phone)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, [patientNumber,givenName.trim(),familyName.trim(),otherNames?.trim()||null,sex,
+      (client_mutation_id,patient_number,given_name,family_name,other_names,sex,date_of_birth,phone,community,district,nhis_number,national_id,emergency_contact_name,emergency_contact_phone)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [clientMutationId,patientNumber,givenName.trim(),familyName.trim(),otherNames?.trim()||null,sex,
       dateOfBirth||null,phone||null,community||null,district||null,nhisNumber||null,nationalId||null,emergencyContactName||null,emergencyContactPhone||null]);
     await connection.query('INSERT INTO patient_facilities (patient_id,facility_id,local_record_number) VALUES (?,?,?)',[result.insertId,req.authUser.facility_id,patientNumber]);
     await connection.query('INSERT IGNORE INTO patient_user_assignments (facility_id,patient_id,user_id,assigned_by) VALUES (?,?,?,?)',[req.authUser.facility_id,result.insertId,req.authUser.id,req.authUser.id]);
+    await assignPatientToStaffUnits(connection,req.authUser.facility_id,result.insertId,req.authUser.id,req.authUser.dataPolicy.patientScope);
     if(duplicateRows.length){
       for(const match of duplicateRows)await connection.query(`INSERT INTO patient_identity_reviews
         (facility_id,matched_patient_id,created_patient_id,reviewed_by,rationale) VALUES (?,?,?,?,?)`,
@@ -381,7 +665,16 @@ app.post('/api/patients', allowRoles('FACILITY_ADMIN','RECORDS_OFFICER','NURSE_M
     }
     await connection.commit();
     res.status(201).json({ id: result.insertId, patientNumber, givenName: givenName.trim(), familyName: familyName.trim() });
-  } catch (error) { await connection.rollback(); next(error); }
+  } catch (error) {
+    await connection.rollback();
+    if(error.code==='ER_DUP_ENTRY'&&clientMutationId){
+      const [[existing]]=await pool.query(`SELECT p.id,p.patient_number,p.given_name,p.family_name
+        FROM patients p JOIN patient_facilities pf ON pf.patient_id=p.id
+        WHERE p.client_mutation_id=? AND pf.facility_id=?`,[clientMutationId,req.authUser.facility_id]);
+      if(existing)return res.status(200).json({id:existing.id,patientNumber:existing.patient_number,givenName:existing.given_name,familyName:existing.family_name,replayed:true});
+    }
+    next(error);
+  }
   finally { connection.release(); }
 });
 
@@ -404,7 +697,7 @@ app.get('/api/patients/:id/history',async(req,res,next)=>{
   try{
     const [linked]=await pool.query('SELECT 1 FROM patient_facilities WHERE patient_id=? AND facility_id=?',[req.params.id,req.authUser.facility_id]);
     if(!linked.length)return res.status(404).json({error:'Patient not registered at this facility.'});
-    if(req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'&&!req.authUser.assignedPatientIds.has(Number(req.params.id)))return res.status(404).json({error:'Patient not found in your assigned caseload.'});
+    if(!isPatientInScope(req.params.id,req.authUser.patientScopeIds))return res.status(404).json({error:'Patient is not available in your assigned care scope.'});
     const canSee=moduleKey=>['SYSTEM_ADMIN','FACILITY_ADMIN'].includes(req.authUser.role)||Boolean(req.authUser.permissions?.[moduleKey]?.can_view);
     let visits=[],clinicalNotes=[],allergies=[],labs=[],vaccines=[],diagnoses=[],admissions=[],prescriptions=[],invoices=[];
     if(canSee('visits'))[visits]=await pool.query(`SELECT e.id,e.started_at,e.encounter_type,e.reason,e.status
@@ -455,12 +748,27 @@ app.patch('/api/patient-safety/:patientId/allergies/:allergyId',allowRoles('FACI
 
 app.post('/api/encounters', allowRoles('FACILITY_ADMIN','CLINICIAN','NURSE_MIDWIFE','RECORDS_OFFICER'), async (req, res, next) => {
   const { patientId, reason, encounterType = 'OPD' } = req.body;
+  const clientMutationId = req.get('Idempotency-Key') || null;
   if (!patientId || !reason?.trim()) return res.status(400).json({ error: 'Patient and reason are required.' });
+  if (!['OPD','IPD','COMMUNITY','MATERNITY','EMERGENCY'].includes(encounterType)) return res.status(400).json({ error: 'Invalid encounter type.' });
+  if (clientMutationId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientMutationId)) {
+    return res.status(400).json({ error: 'Idempotency-Key must be a UUID.' });
+  }
   try {
-    const [result] = await pool.query(`INSERT INTO encounters (patient_id, facility_id, encounter_type, reason, status)
-      VALUES (?, ?, ?, ?, 'REGISTERED')`, [patientId, req.authUser.facility_id, encounterType, reason.trim()]);
+    if (clientMutationId) {
+      const [[existing]] = await pool.query('SELECT id,status FROM encounters WHERE client_mutation_id=? AND facility_id=?', [clientMutationId,req.authUser.facility_id]);
+      if (existing) return res.status(200).json({ id: existing.id, status: existing.status, replayed: true });
+    }
+    const [result] = await pool.query(`INSERT INTO encounters (client_mutation_id,patient_id,facility_id,encounter_type,reason,status)
+      VALUES (?,?,?,?,?,'REGISTERED')`, [clientMutationId,patientId,req.authUser.facility_id,encounterType,reason.trim()]);
     res.status(201).json({ id: result.insertId, status: 'REGISTERED' });
-  } catch (error) { next(error); }
+  } catch (error) {
+    if(error.code==='ER_DUP_ENTRY'&&clientMutationId){
+      const [[existing]]=await pool.query('SELECT id,status FROM encounters WHERE client_mutation_id=? AND facility_id=?',[clientMutationId,req.authUser.facility_id]);
+      if(existing)return res.status(200).json({id:existing.id,status:existing.status,replayed:true});
+    }
+    next(error);
+  }
 });
 
 app.get('/api/facilities', async (_req, res, next) => {
@@ -629,6 +937,7 @@ app.patch('/api/referrals/:id', allowRoles('FACILITY_ADMIN','CLINICIAN','NURSE_M
     if(status==='ACCEPTED'&&Number(referral.to_facility_id)===Number(req.authUser.facility_id)){
       await connection.query('INSERT IGNORE INTO patient_facilities (patient_id,facility_id,local_record_number) VALUES (?,?,?)',[referral.patient_id,req.authUser.facility_id,referral.patient_number]);
       await connection.query('INSERT IGNORE INTO patient_user_assignments (facility_id,patient_id,user_id,assigned_by) VALUES (?,?,?,?)',[req.authUser.facility_id,referral.patient_id,req.authUser.id,req.authUser.id]);
+      await assignPatientToStaffUnits(connection,req.authUser.facility_id,referral.patient_id,req.authUser.id,req.authUser.dataPolicy.patientScope);
     }
     await connection.commit();res.json({id:Number(req.params.id),status,patientLinked:status==='ACCEPTED'&&Number(referral.to_facility_id)===Number(req.authUser.facility_id)});
   } catch (error) { await connection.rollback();next(error); }
@@ -637,23 +946,115 @@ app.patch('/api/referrals/:id', allowRoles('FACILITY_ADMIN','CLINICIAN','NURSE_M
 
 app.get('/api/admissions', async (req, res, next) => {
   try {
-    const [rows] = await pool.query(`SELECT a.*, e.reason, p.patient_number,
+    const [rows] = await pool.query(`SELECT a.*,COALESCE(w.name,a.ward) AS ward,b.bed_code,e.reason,p.patient_number,
       CONCAT_WS(' ',p.given_name,p.family_name) AS patient_name FROM admissions a
       JOIN encounters e ON e.id=a.encounter_id JOIN patients p ON p.id=e.patient_id
+      LEFT JOIN beds b ON b.id=a.bed_id AND b.facility_id=a.facility_id
+      LEFT JOIN facility_work_units w ON w.id=b.work_unit_id AND w.facility_id=a.facility_id
       WHERE a.facility_id=? ORDER BY a.admitted_at DESC LIMIT 200`, [Number(req.query.facilityId || req.authUser.facility_id)]);
     res.json(rows);
   } catch (error) { next(error); }
 });
 
-app.post('/api/admissions', allowRoles('FACILITY_ADMIN','CLINICIAN','NURSE_MIDWIFE'), async (req, res, next) => {
-  const { encounterId, ward } = req.body;
-  if (!encounterId || !ward?.trim()) return res.status(400).json({ error: 'Visit and ward are required.' });
+app.get('/api/beds', async (req, res, next) => {
+  try {
+    const [rows] = await pool.query(`SELECT b.id,b.bed_code,b.status,w.id AS work_unit_id,w.name AS ward,
+      a.id AS active_admission_id,p.patient_number,CONCAT_WS(' ',p.given_name,p.family_name) AS patient_name
+      FROM beds b JOIN facility_work_units w ON w.id=b.work_unit_id AND w.facility_id=b.facility_id
+      LEFT JOIN admissions a ON a.bed_id=b.id AND a.facility_id=b.facility_id AND a.status='ADMITTED'
+      LEFT JOIN encounters e ON e.id=a.encounter_id AND e.facility_id=a.facility_id
+      LEFT JOIN patients p ON p.id=e.patient_id
+      WHERE b.facility_id=? AND w.active=1 ORDER BY w.name,b.bed_code`, [req.authUser.facility_id]);
+    res.json(rows.map(row => ({ ...row, status: row.active_admission_id ? 'OCCUPIED' : row.status })));
+  } catch (error) { next(error); }
+});
+
+app.get('/api/facility-wards', allowRoles('FACILITY_ADMIN'), async (req, res, next) => {
+  try {
+    const [rows] = await pool.query(`SELECT w.id,w.code,w.name,w.active,b.id AS bed_id,b.bed_code,b.status,
+      a.id AS active_admission_id FROM facility_work_units w
+      LEFT JOIN beds b ON b.work_unit_id=w.id AND b.facility_id=w.facility_id
+      LEFT JOIN admissions a ON a.bed_id=b.id AND a.facility_id=b.facility_id AND a.status='ADMITTED'
+      WHERE w.facility_id=? AND w.unit_type='WARD' ORDER BY w.name,b.bed_code`, [req.authUser.facility_id]);
+    const wards = new Map();
+    for (const row of rows) {
+      if (!wards.has(row.id)) wards.set(row.id, { id: row.id, code: row.code, name: row.name, active: Boolean(row.active), beds: [] });
+      if (row.bed_id) wards.get(row.id).beds.push({
+        id: row.bed_id, bed_code: row.bed_code,
+        status: row.active_admission_id ? 'OCCUPIED' : row.status
+      });
+    }
+    res.json([...wards.values()]);
+  } catch (error) { next(error); }
+});
+
+app.post('/api/facility-wards', allowRoles('FACILITY_ADMIN'), async (req, res, next) => {
+  const code = String(req.body.code || '').trim().toUpperCase();
+  const name = String(req.body.name || '').trim();
+  if (!/^[A-Z0-9_-]{2,48}$/.test(code) || !name || name.length > 160) return res.status(400).json({ error: 'Ward code (2–48 letters, digits, hyphens, or underscores) and name are required.' });
+  try {
+    const [result] = await pool.query(`INSERT INTO facility_work_units (facility_id,unit_type,code,name)
+      VALUES (?,'WARD',?,?)`, [req.authUser.facility_id,code,name]);
+    res.status(201).json({ id: result.insertId, code, name });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/facility-beds', allowRoles('FACILITY_ADMIN'), async (req, res, next) => {
+  const workUnitId = Number(req.body.workUnitId);
+  const bedCode = String(req.body.bedCode || '').trim().toUpperCase();
+  if (!Number.isSafeInteger(workUnitId) || workUnitId < 1 || !/^[A-Z0-9_-]{1,48}$/.test(bedCode)) {
+    return res.status(400).json({ error: 'Choose a ward and provide a valid bed code.' });
+  }
+  try {
+    const [[ward]] = await pool.query(`SELECT id FROM facility_work_units
+      WHERE id=? AND facility_id=? AND unit_type='WARD' AND active=1`, [workUnitId,req.authUser.facility_id]);
+    if (!ward) return res.status(404).json({ error: 'Active ward not found in this facility.' });
+    const [result] = await pool.query(`INSERT INTO beds (facility_id,work_unit_id,bed_code)
+      VALUES (?,?,?)`, [req.authUser.facility_id,workUnitId,bedCode]);
+    res.status(201).json({ id: result.insertId, workUnitId, bedCode });
+  } catch (error) { next(error); }
+});
+
+app.patch('/api/facility-beds/:id/status', allowRoles('FACILITY_ADMIN'), async (req, res, next) => {
+  const { status } = req.body;
+  if (!['EMPTY','OUT_OF_SERVICE'].includes(status)) return res.status(400).json({ error: 'A bed can only be marked empty or out of service here.' });
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
-    const [visits] = await connection.query('SELECT id FROM encounters WHERE id=? AND facility_id=?', [encounterId, req.authUser.facility_id]);
-    if (!visits.length) { await connection.rollback(); return res.status(404).json({ error: 'Visit not found at your facility.' }); }
-    const [result] = await connection.query('INSERT INTO admissions (encounter_id, facility_id, ward) VALUES (?, ?, ?)', [encounterId, req.authUser.facility_id, ward.trim()]);
+    const [[bed]] = await connection.query('SELECT id FROM beds WHERE id=? AND facility_id=? FOR UPDATE', [req.params.id,req.authUser.facility_id]);
+    if (!bed) { await connection.rollback(); return res.status(404).json({ error: 'Bed not found in this facility.' }); }
+    const [[activeAdmission]] = await connection.query(`SELECT id FROM admissions
+      WHERE bed_id=? AND facility_id=? AND status='ADMITTED' LIMIT 1`, [bed.id,req.authUser.facility_id]);
+    if (activeAdmission) { await connection.rollback(); return res.status(409).json({ error: 'An occupied bed cannot be changed until the patient is discharged or transferred.' }); }
+    await connection.query('UPDATE beds SET status=? WHERE id=? AND facility_id=?', [status,bed.id,req.authUser.facility_id]);
+    await connection.commit();
+    res.json({ id: bed.id, status });
+  } catch (error) { await connection.rollback(); next(error); }
+  finally { connection.release(); }
+});
+
+app.post('/api/admissions', allowRoles('FACILITY_ADMIN','CLINICIAN','NURSE_MIDWIFE'), async (req, res, next) => {
+  const encounterId = Number(req.body.encounterId);
+  const bedId = Number(req.body.bedId);
+  if (!Number.isSafeInteger(encounterId) || encounterId < 1 || !Number.isSafeInteger(bedId) || bedId < 1) return res.status(400).json({ error: 'An active visit and available bed are required.' });
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[visit]] = await connection.query('SELECT id,status FROM encounters WHERE id=? AND facility_id=? FOR UPDATE', [encounterId,req.authUser.facility_id]);
+    if (!visit) { await connection.rollback(); return res.status(404).json({ error: 'Visit not found at your facility.' }); }
+    if (['COMPLETED','CANCELLED'].includes(visit.status)) { await connection.rollback(); return res.status(409).json({ error: 'A completed or cancelled visit cannot be admitted.' }); }
+    const [[existingAdmission]] = await connection.query(`SELECT id FROM admissions
+      WHERE encounter_id=? AND facility_id=? AND status='ADMITTED' LIMIT 1 FOR UPDATE`, [encounterId,req.authUser.facility_id]);
+    if (existingAdmission) { await connection.rollback(); return res.status(409).json({ error: 'This visit already has an active admission.' }); }
+    const [[bed]] = await connection.query(`SELECT b.id,b.status,w.name AS ward FROM beds b
+      JOIN facility_work_units w ON w.id=b.work_unit_id AND w.facility_id=b.facility_id
+      WHERE b.id=? AND b.facility_id=? AND w.unit_type='WARD' AND w.active=1 FOR UPDATE`, [bedId,req.authUser.facility_id]);
+    if (!bed) { await connection.rollback(); return res.status(404).json({ error: 'Bed not found at this facility.' }); }
+    const [[bedAdmission]] = await connection.query(`SELECT id FROM admissions
+      WHERE bed_id=? AND facility_id=? AND status='ADMITTED' LIMIT 1`, [bedId,req.authUser.facility_id]);
+    if (bed.status !== 'EMPTY' || bedAdmission) { await connection.rollback(); return res.status(409).json({ error: 'This bed is no longer available. Refresh the bed list and choose another.' }); }
+    const [result] = await connection.query('INSERT INTO admissions (encounter_id,facility_id,ward,bed_id) VALUES (?,?,?,?)', [encounterId,req.authUser.facility_id,bed.ward,bedId]);
+    await connection.query("UPDATE beds SET status='OCCUPIED' WHERE id=? AND facility_id=?", [bedId,req.authUser.facility_id]);
     await connection.query("UPDATE encounters SET status='IN_CARE', encounter_type='IPD' WHERE id=?", [encounterId]);
     await connection.commit(); res.status(201).json({ id: result.insertId, status: 'ADMITTED' });
   } catch (error) { await connection.rollback(); next(error); }
@@ -664,9 +1065,10 @@ app.patch('/api/admissions/:id/discharge', allowRoles('FACILITY_ADMIN','CLINICIA
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
-    const [result] = await connection.query("UPDATE admissions SET status='DISCHARGED', discharged_at=CURRENT_TIMESTAMP, discharge_summary=? WHERE id=? AND facility_id=? AND status='ADMITTED'", [req.body.dischargeSummary || null, req.params.id, req.authUser.facility_id]);
-    if (!result.affectedRows) { await connection.rollback(); return res.status(404).json({ error: 'Active admission not found.' }); }
-    const [[admission]] = await connection.query('SELECT encounter_id FROM admissions WHERE id=?', [req.params.id]);
+    const [[admission]] = await connection.query("SELECT encounter_id,bed_id FROM admissions WHERE id=? AND facility_id=? AND status='ADMITTED' FOR UPDATE", [req.params.id,req.authUser.facility_id]);
+    if (!admission) { await connection.rollback(); return res.status(404).json({ error: 'Active admission not found.' }); }
+    await connection.query("UPDATE admissions SET status='DISCHARGED', discharged_at=CURRENT_TIMESTAMP, discharge_summary=? WHERE id=? AND facility_id=?", [req.body.dischargeSummary || null, req.params.id, req.authUser.facility_id]);
+    if (admission.bed_id) await connection.query("UPDATE beds SET status='EMPTY' WHERE id=? AND facility_id=? AND status='OCCUPIED'", [admission.bed_id,req.authUser.facility_id]);
     await connection.query("UPDATE encounters SET status='COMPLETED' WHERE id=?", [admission.encounter_id]);
     await connection.commit(); res.json({ id: Number(req.params.id), status: 'DISCHARGED' });
   } catch (error) { await connection.rollback(); next(error); }
@@ -1004,16 +1406,91 @@ app.patch('/api/facility-settings',allowRoles('FACILITY_ADMIN'),async(req,res,ne
   try{await pool.query('UPDATE facilities SET name=?,region=?,district=?,sub_district=? WHERE id=?',[name.trim(),region||'',district.trim(),subDistrict||null,req.authUser.facility_id]);res.json({status:'updated'});}
   catch(error){next(error);}
 });
+app.get('/api/facility-services',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+  try{
+    const [[facility]]=await pool.query('SELECT facility_type FROM facilities WHERE id=?',[req.authUser.facility_id]);
+    const [enabledRows]=await pool.query('SELECT service_key,enabled FROM facility_services WHERE facility_id=?',[req.authUser.facility_id]);
+    const [prices]=await pool.query('SELECT service_code,name,category,amount,active FROM service_prices WHERE facility_id=? ORDER BY name',[req.authUser.facility_id]);
+    const enabled=new Map(enabledRows.map(row=>[row.service_key,Boolean(row.enabled)]));
+    res.json({facilityType:facility?.facility_type,services:FACILITY_SERVICE_CATALOG.map(service=>({...service,enabled:enabled.get(service.key)||false})),prices});
+  }catch(error){next(error);}
+});
+app.put('/api/facility-services',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+  const {services,prices=[]}=req.body;
+  const serviceKeys=new Set(FACILITY_SERVICE_CATALOG.map(service=>service.key));
+  if(!Array.isArray(services)||services.length!==serviceKeys.size||new Set(services.map(service=>service?.key)).size!==serviceKeys.size||
+    services.some(service=>!serviceKeys.has(service?.key)||typeof service.enabled!=='boolean')) {
+    return res.status(400).json({error:'Provide one enabled/disabled value for every supported facility service.'});
+  }
+  if(services.some(service=>['patients','visits'].includes(service.key)&&!service.enabled)) {
+    return res.status(400).json({error:'Patient records and visits are core facility services and cannot be disabled.'});
+  }
+  if(!Array.isArray(prices)||prices.some(price=>!price||typeof price.serviceCode!=='string'||!Number.isFinite(Number(price.amount))||Number(price.amount)<0||Number(price.amount)>10000000||typeof price.active!=='boolean')) {
+    return res.status(400).json({error:'Each tariff requires a service code, non-negative GHS amount, and active flag.'});
+  }
+  const connection=await pool.getConnection();
+  try{
+    await connection.beginTransaction();
+    if(services.some(service=>service.key==='admissions'&&!service.enabled)){
+      const [[activeAdmissions]]=await connection.query(`SELECT COUNT(*) AS total FROM admissions
+        WHERE facility_id=? AND status='ADMITTED'`,[req.authUser.facility_id]);
+      if(Number(activeAdmissions.total)){await connection.rollback();return res.status(409).json({error:'Admissions cannot be disabled while patients remain admitted.'});}
+    }
+    for(const service of services)await connection.query(`INSERT INTO facility_services (facility_id,service_key,enabled) VALUES (?,?,?)
+      ON DUPLICATE KEY UPDATE enabled=VALUES(enabled)`,[req.authUser.facility_id,service.key,service.enabled]);
+    for(const price of prices){
+      const [[existing]]=await connection.query('SELECT id FROM service_prices WHERE facility_id=? AND service_code=?',[req.authUser.facility_id,price.serviceCode]);
+      if(!existing){await connection.rollback();return res.status(400).json({error:`Unknown facility tariff: ${price.serviceCode}.`});}
+      await connection.query('UPDATE service_prices SET amount=?,active=? WHERE facility_id=? AND service_code=?',[Number(price.amount),price.active,req.authUser.facility_id,price.serviceCode]);
+    }
+    await connection.commit();
+    res.json({status:'updated'});
+  }catch(error){await connection.rollback();next(error);}
+  finally{connection.release();}
+});
+app.get('/api/reports/config',async(req,res,next)=>{
+  try{
+    const [[facility]]=await pool.query('SELECT code,name,dhims_org_unit_id FROM facilities WHERE id=?',[req.authUser.facility_id]);
+    const [rows]=await pool.query('SELECT metric_key,data_element_id,category_option_combo_id,active FROM facility_reporting_mappings WHERE facility_id=?',[req.authUser.facility_id]);
+    const existing=new Map(rows.map(row=>[row.metric_key,row]));
+    res.json({facility,metrics:GHANA_REPORTING_METRICS.map(metric=>{const row=existing.get(metric.key);return {...metric,dataElementId:row?.data_element_id||'',categoryOptionComboId:row?.category_option_combo_id||'',active:Boolean(row?.active)};})});
+  }catch(error){next(error);}
+});
+app.put('/api/reports/config',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+  const orgUnitId=req.body.orgUnitId===''||req.body.orgUnitId==null?null:String(req.body.orgUnitId).trim();
+  const {mappings}=req.body;
+  const metricKeys=new Set(GHANA_REPORTING_METRICS.map(metric=>metric.key));
+  if((orgUnitId&&!isValidReportingId(orgUnitId))||!Array.isArray(mappings)||mappings.length!==metricKeys.size||
+    new Set(mappings.map(mapping=>mapping?.metricKey)).size!==metricKeys.size||
+    mappings.some(mapping=>!metricKeys.has(mapping?.metricKey)||typeof mapping.active!=='boolean'||
+      (mapping.active&&(!isValidReportingId(mapping.dataElementId)||!isValidReportingId(mapping.categoryOptionComboId)))||
+      (mapping.dataElementId&&!isValidReportingId(mapping.dataElementId))||
+      (mapping.categoryOptionComboId&&!isValidReportingId(mapping.categoryOptionComboId)))) {
+    return res.status(400).json({error:'Provide valid DHIS2 identifiers. Active mappings require data-element and category-option-combo IDs.'});
+  }
+  const connection=await pool.getConnection();
+  try{
+    await connection.beginTransaction();
+    await connection.query('UPDATE facilities SET dhims_org_unit_id=? WHERE id=?',[orgUnitId,req.authUser.facility_id]);
+    for(const mapping of mappings)await connection.query(`INSERT INTO facility_reporting_mappings
+      (facility_id,metric_key,data_element_id,category_option_combo_id,active) VALUES (?,?,?,?,?)
+      ON DUPLICATE KEY UPDATE data_element_id=VALUES(data_element_id),category_option_combo_id=VALUES(category_option_combo_id),active=VALUES(active)`,
+      [req.authUser.facility_id,mapping.metricKey,mapping.dataElementId||'',mapping.categoryOptionComboId||null,mapping.active]);
+    await connection.commit();
+    res.json({status:'updated'});
+  }catch(error){await connection.rollback();next(error);}
+  finally{connection.release();}
+});
 app.get('/api/admin/users',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
-  try{const facilityId=Number(req.query.facilityId||req.authUser.facility_id);const [rows]=await pool.query('SELECT id,display_name,email,role,active,created_at FROM users WHERE facility_id=? ORDER BY display_name',[facilityId]);res.json(rows);}
+  try{const facilityId=Number(req.query.facilityId||req.authUser.facility_id);const [rows]=await pool.query('SELECT id,display_name,email,email_verified_at,role,active,created_at FROM users WHERE facility_id=? ORDER BY display_name',[facilityId]);res.json(rows);}
   catch(error){next(error);}
 });
 app.post('/api/admin/users',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
   const {displayName,email,password,role}=req.body;
   const facilityId=Number(req.body.facilityId||req.authUser.facility_id);
   const roles=['FACILITY_ADMIN','CLINICIAN','NURSE_MIDWIFE','LAB_TECH','PHARMACIST','RECORDS_OFFICER','CASHIER','REPORTING_OFFICER'];
-  if(!displayName?.trim()||!email?.trim()||!password||password.length<12||!roles.includes(role))return res.status(400).json({error:'Name, valid email, role, and a password of at least 12 characters are required.'});
-  try{const hash=await bcrypt.hash(password,12);const [result]=await pool.query('INSERT INTO users (facility_id,display_name,email,password_hash,role) VALUES (?,?,?,?,?)',[facilityId,displayName.trim(),email.trim().toLowerCase(),hash,role]);res.status(201).json({id:result.insertId});}
+  if(!displayName?.trim()||!email?.trim()||!isValidPassword(password)||!roles.includes(role))return res.status(400).json({error:'Name, valid email, role, and a password of 12–72 characters (maximum 72 UTF-8 bytes) are required.'});
+  try{const hash=await bcrypt.hash(password,12);const [result]=await pool.query('INSERT INTO users (facility_id,display_name,email,password_hash,role,must_change_password) VALUES (?,?,?,?,?,TRUE)',[facilityId,displayName.trim(),email.trim().toLowerCase(),hash,role]);res.status(201).json({id:result.insertId});}
   catch(error){next(error);}
 });
 app.patch('/api/admin/users/:id/active',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
@@ -1031,7 +1508,17 @@ app.get('/api/admin/patient-access',allowRoles('FACILITY_ADMIN'),async(req,res,n
     const [patients]=await pool.query(`SELECT p.id,p.patient_number,CONCAT_WS(' ',p.given_name,p.family_name) AS patient_name FROM patients p JOIN patient_facilities pf ON pf.patient_id=p.id WHERE pf.facility_id=? AND p.archived_at IS NULL ORDER BY p.family_name,p.given_name LIMIT 500`,[facilityId]);
     const [users]=await pool.query('SELECT id,display_name,role FROM users WHERE facility_id=? AND active=1 ORDER BY display_name',[facilityId]);
     const [assignments]=await pool.query(`SELECT a.patient_id,a.user_id,p.patient_number,CONCAT_WS(' ',p.given_name,p.family_name) AS patient_name,u.display_name,u.role FROM patient_user_assignments a JOIN patients p ON p.id=a.patient_id JOIN users u ON u.id=a.user_id WHERE a.facility_id=? ORDER BY p.family_name,u.display_name`,[facilityId]);
-    res.json({patients,users,assignments});}
+    const [workUnits]=await pool.query('SELECT id,unit_type,code,name,active FROM facility_work_units WHERE facility_id=? ORDER BY unit_type,name',[facilityId]);
+    const [staffWorkUnitAssignments]=await pool.query(`SELECT sua.user_id,sua.work_unit_id,u.display_name,u.role,wu.unit_type,wu.code,wu.name
+      FROM staff_work_unit_assignments sua JOIN users u ON u.id=sua.user_id AND u.facility_id=sua.facility_id
+      JOIN facility_work_units wu ON wu.id=sua.work_unit_id AND wu.facility_id=sua.facility_id
+      WHERE sua.facility_id=? ORDER BY wu.unit_type,wu.name,u.display_name`,[facilityId]);
+    const [patientWorkUnitAssignments]=await pool.query(`SELECT pua.patient_id,pua.work_unit_id,p.patient_number,
+      CONCAT_WS(' ',p.given_name,p.family_name) AS patient_name,wu.unit_type,wu.code,wu.name
+      FROM patient_work_unit_assignments pua JOIN patients p ON p.id=pua.patient_id
+      JOIN facility_work_units wu ON wu.id=pua.work_unit_id AND wu.facility_id=pua.facility_id
+      WHERE pua.facility_id=? ORDER BY wu.unit_type,wu.name,p.family_name,p.given_name`,[facilityId]);
+    res.json({patients,users,assignments,workUnits,staffWorkUnitAssignments,patientWorkUnitAssignments});}
   catch(error){next(error);}
 });
 app.post('/api/admin/patient-access',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
@@ -1045,6 +1532,65 @@ app.delete('/api/admin/patient-access/:patientId/:userId',allowRoles('FACILITY_A
   try{await pool.query('DELETE FROM patient_user_assignments WHERE facility_id=? AND patient_id=? AND user_id=?',[req.authUser.facility_id,req.params.patientId,req.params.userId]);res.json({status:'unassigned'});}
   catch(error){next(error);}
 });
+app.post('/api/admin/work-units',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+ const {unitType,code,name}=req.body;
+ if(!['DEPARTMENT','WARD','CHPS_ZONE','CARE_TEAM'].includes(unitType)||!/^[A-Za-z0-9_-]{1,48}$/.test(String(code||''))||!String(name||'').trim()||String(name).trim().length>160)
+   return res.status(400).json({error:'Choose a valid care-area type, code, and name.'});
+ try{
+   const [result]=await pool.query('INSERT INTO facility_work_units (facility_id,unit_type,code,name) VALUES (?,?,?,?)',
+     [req.authUser.facility_id,unitType,code,name.trim()]);
+   res.status(201).json({id:result.insertId,unitType,code,name:name.trim(),active:true});
+ }catch(error){next(error);}
+});
+app.patch('/api/admin/work-units/:id',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+ if(typeof req.body.active!=='boolean')return res.status(400).json({error:'Active must be true or false.'});
+ try{
+   const [[unit]]=await pool.query('SELECT id,unit_type FROM facility_work_units WHERE id=? AND facility_id=?',[req.params.id,req.authUser.facility_id]);
+   if(!unit)return res.status(404).json({error:'Care area not found.'});
+   if(!req.body.active&&unit.unit_type==='WARD'){
+     const [[occupied]]=await pool.query(`SELECT COUNT(*) AS total FROM beds b
+       JOIN admissions a ON a.bed_id=b.id AND a.facility_id=b.facility_id AND a.status='ADMITTED'
+       WHERE b.work_unit_id=? AND b.facility_id=?`,[unit.id,req.authUser.facility_id]);
+     if(Number(occupied.total))return res.status(409).json({error:'A ward with admitted patients cannot be deactivated.'});
+   }
+   await pool.query('UPDATE facility_work_units SET active=? WHERE id=? AND facility_id=?',[req.body.active,unit.id,req.authUser.facility_id]);
+   res.json({id:unit.id,active:req.body.active});
+ }catch(error){next(error);}
+});
+app.post('/api/admin/staff-work-units',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+ const userId=Number(req.body.userId),workUnitId=Number(req.body.workUnitId);
+ if(!Number.isSafeInteger(userId)||userId<1||!Number.isSafeInteger(workUnitId)||workUnitId<1)return res.status(400).json({error:'Choose a staff member and care area.'});
+ try{
+   const [[unit]]=await pool.query('SELECT id FROM facility_work_units WHERE id=? AND facility_id=? AND active=1',[workUnitId,req.authUser.facility_id]);
+   const [[staff]]=await pool.query('SELECT id FROM users WHERE id=? AND facility_id=? AND active=1',[userId,req.authUser.facility_id]);
+   if(!unit||!staff)return res.status(404).json({error:'Active care area or staff member was not found in this facility.'});
+   await pool.query('INSERT IGNORE INTO staff_work_unit_assignments (facility_id,user_id,work_unit_id,assigned_by) VALUES (?,?,?,?)',
+     [req.authUser.facility_id,userId,workUnitId,req.authUser.id]);
+   res.status(201).json({status:'assigned',userId,workUnitId});
+ }catch(error){next(error);}
+});
+app.delete('/api/admin/staff-work-units/:userId/:workUnitId',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+ try{await pool.query('DELETE FROM staff_work_unit_assignments WHERE facility_id=? AND user_id=? AND work_unit_id=?',
+   [req.authUser.facility_id,req.params.userId,req.params.workUnitId]);res.json({status:'unassigned'});}
+ catch(error){next(error);}
+});
+app.post('/api/admin/patient-work-units',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+ const patientId=Number(req.body.patientId),workUnitId=Number(req.body.workUnitId);
+ if(!Number.isSafeInteger(patientId)||patientId<1||!Number.isSafeInteger(workUnitId)||workUnitId<1)return res.status(400).json({error:'Choose a patient and care area.'});
+ try{
+   const [[patient]]=await pool.query('SELECT 1 FROM patient_facilities WHERE patient_id=? AND facility_id=?',[patientId,req.authUser.facility_id]);
+   const [[unit]]=await pool.query('SELECT id FROM facility_work_units WHERE id=? AND facility_id=? AND active=1',[workUnitId,req.authUser.facility_id]);
+   if(!patient||!unit)return res.status(404).json({error:'Patient or active care area was not found in this facility.'});
+   await pool.query('INSERT IGNORE INTO patient_work_unit_assignments (facility_id,patient_id,work_unit_id,assigned_by) VALUES (?,?,?,?)',
+     [req.authUser.facility_id,patientId,workUnitId,req.authUser.id]);
+   res.status(201).json({status:'assigned',patientId,workUnitId});
+ }catch(error){next(error);}
+});
+app.delete('/api/admin/patient-work-units/:patientId/:workUnitId',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
+ try{await pool.query('DELETE FROM patient_work_unit_assignments WHERE facility_id=? AND patient_id=? AND work_unit_id=?',
+   [req.authUser.facility_id,req.params.patientId,req.params.workUnitId]);res.json({status:'unassigned'});}
+ catch(error){next(error);}
+});
 app.put('/api/admin/permissions',allowRoles('FACILITY_ADMIN'),async(req,res,next)=>{
   const facilityId=Number(req.body.facilityId||req.authUser.facility_id);const {role,permissions,dataPolicy}=req.body;
   if(!ACCESS_ROLES.includes(role)||!Array.isArray(permissions)||permissions.length!==ACCESS_MODULES.length)return res.status(400).json({error:'Select a supported staff role and provide the complete module permission matrix.'});
@@ -1052,7 +1598,7 @@ app.put('/api/admin/permissions',allowRoles('FACILITY_ADMIN'),async(req,res,next
   const validModules=new Set(ACCESS_MODULES.map(module=>module.key));
   if(permissions.some(item=>!validModules.has(item.module_key)||['can_view','can_create','can_update','can_delete'].some(key=>typeof item[key]!=='boolean')||(!item.can_view&&(item.can_create||item.can_update||item.can_delete)))||new Set(permissions.map(item=>item.module_key)).size!==ACCESS_MODULES.length)return res.status(400).json({error:'Each module needs explicit permissions. Create, update, and delete require view access.'});
   const validFields=new Set(PATIENT_DATA_FIELDS.map(field=>field.key));
-  if(!dataPolicy||!['FACILITY','ASSIGNED_PATIENTS'].includes(dataPolicy.patient_scope)||!Array.isArray(dataPolicy.visible_fields)||dataPolicy.visible_fields.some(field=>!validFields.has(field))||new Set(dataPolicy.visible_fields).size!==dataPolicy.visible_fields.length)return res.status(400).json({error:'Choose a valid patient record scope and patient field visibility list.'});
+  if(!dataPolicy||!PATIENT_SCOPES.includes(dataPolicy.patient_scope)||!Array.isArray(dataPolicy.visible_fields)||dataPolicy.visible_fields.some(field=>!validFields.has(field))||new Set(dataPolicy.visible_fields).size!==dataPolicy.visible_fields.length)return res.status(400).json({error:'Choose a valid patient record scope and patient field visibility list.'});
   let connection;
   try{connection=await pool.getConnection();await connection.beginTransaction();for(const item of permissions)await connection.query(`INSERT INTO facility_role_permissions (facility_id,role,module_key,can_view,can_create,can_update,can_delete) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE can_view=VALUES(can_view),can_create=VALUES(can_create),can_update=VALUES(can_update),can_delete=VALUES(can_delete)`,[facilityId,role,item.module_key,item.can_view,item.can_create,item.can_update,item.can_delete]);await connection.query(`INSERT INTO facility_role_data_policies (facility_id,role,patient_scope,visible_fields) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE patient_scope=VALUES(patient_scope),visible_fields=VALUES(visible_fields)`,[facilityId,role,dataPolicy.patient_scope,JSON.stringify(dataPolicy.visible_fields)]);await connection.commit();res.json({status:'updated',facilityId,role});}
   catch(error){if(connection)await connection.rollback();next(error);}
@@ -1062,8 +1608,19 @@ app.post('/api/admin/facilities',allowRoles('SYSTEM_ADMIN'),async(req,res,next)=
   const {code,name,facilityType,region,district,subDistrict}=req.body;
   const types=['CHPS','CLINIC','MATERNITY_HOME','HEALTH_CENTRE','POLYCLINIC','DISTRICT_HOSPITAL','REGIONAL_HOSPITAL','TEACHING_HOSPITAL','SPECIALIST','OTHER'];
   if(!code?.trim()||!name?.trim()||!types.includes(facilityType)||!district?.trim())return res.status(400).json({error:'Facility code, name, type, and district are required.'});
-  try{const [result]=await pool.query('INSERT INTO facilities (code,name,facility_type,region,district,sub_district) VALUES (?,?,?,?,?,?)',[code.trim().toUpperCase(),name.trim(),facilityType,region||'',district.trim(),subDistrict||null]);await seedFacilityRolePermissions(pool,result.insertId);res.status(201).json({id:result.insertId});}
-  catch(error){next(error);}
+  let connection;
+  try{
+    connection=await pool.getConnection();
+    await connection.beginTransaction();
+    const [result]=await connection.query('INSERT INTO facilities (code,name,facility_type,region,district,sub_district) VALUES (?,?,?,?,?,?)',[code.trim().toUpperCase(),name.trim(),facilityType,region||'',district.trim(),subDistrict||null]);
+    await seedFacilityRolePermissions(connection,result.insertId);
+    await seedFacilityOperations(connection,result.insertId,facilityType);
+    await connection.commit();
+    res.status(201).json({id:result.insertId});
+  }catch(error){
+    if(connection)await connection.rollback();
+    next(error);
+  }finally{connection?.release();}
 });
 app.post('/api/outreach',allowRoles('FACILITY_ADMIN','NURSE_MIDWIFE','CLINICIAN'),async(req,res,next)=>{
   const {householdId,patientId,workerName,activity,outcome,visitedOn,followUpOn,status='COMPLETED'}=req.body;
@@ -1092,12 +1649,11 @@ app.patch('/api/appointments/:id/status',allowRoles('FACILITY_ADMIN','CLINICIAN'
 app.get('/api/reports/summary', async (req, res, next) => {
   try {
     const facilityId = Number(req.query.facilityId || req.authUser.facility_id);
-    const assignedClause=req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'?' AND e.patient_id IN (SELECT patient_id FROM patient_user_assignments WHERE facility_id=? AND user_id=?)':'';
-    const assignedParams=req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'?[facilityId,req.authUser.id]:[];
+    const scope=patientScopeCondition(req.authUser.dataPolicy.patientScope,'e.patient_id','e.facility_id',req.authUser.id);
     const [rows] = await pool.query(`SELECT DATE(e.started_at) AS service_date, e.encounter_type,
       e.status, COUNT(*) AS total FROM encounters e WHERE e.facility_id=?
-      AND e.started_at >= DATE_SUB(CURRENT_DATE, INTERVAL 30 DAY)${assignedClause}
-      GROUP BY DATE(e.started_at), e.encounter_type, e.status ORDER BY service_date DESC`, [facilityId,...assignedParams]);
+      AND e.started_at >= DATE_SUB(CURRENT_DATE, INTERVAL 30 DAY) AND (${scope.sql})
+      GROUP BY DATE(e.started_at), e.encounter_type, e.status ORDER BY service_date DESC`, [facilityId,...scope.params]);
     res.json(rows);
   } catch (error) { next(error); }
 });
@@ -1108,11 +1664,11 @@ app.get('/api/reports/dhims-export.csv',allowRoles('FACILITY_ADMIN','REPORTING_O
     const to=String(req.query.to||new Date().toISOString().slice(0,10));
     if(!/^\d{4}-\d{2}-\d{2}$/.test(from)||!/^\d{4}-\d{2}-\d{2}$/.test(to))return res.status(400).json({error:'Dates must use YYYY-MM-DD.'});
     const [[facility]]=await pool.query('SELECT code,name,facility_type,region,district FROM facilities WHERE id=?',[req.authUser.facility_id]);
-    const assignedClause=req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'?' AND patient_id IN (SELECT patient_id FROM patient_user_assignments WHERE facility_id=? AND user_id=?)':'';
-    const assignedParams=req.authUser.dataPolicy.patientScope==='ASSIGNED_PATIENTS'?[req.authUser.facility_id,req.authUser.id]:[];
-    const [rows]=await pool.query(`SELECT DATE(started_at) AS service_date,encounter_type,status,COUNT(*) AS total
-      FROM encounters WHERE facility_id=? AND DATE(started_at) BETWEEN ? AND ?${assignedClause}
-      GROUP BY DATE(started_at),encounter_type,status ORDER BY service_date,encounter_type,status`,[req.authUser.facility_id,from,to,...assignedParams]);
+    const scope=patientScopeCondition(req.authUser.dataPolicy.patientScope,'e.patient_id','e.facility_id',req.authUser.id);
+    const [rows]=await pool.query(`SELECT DATE(e.started_at) AS service_date,e.encounter_type,e.status,COUNT(*) AS total
+      FROM encounters e WHERE e.facility_id=? AND DATE(e.started_at) BETWEEN ? AND ? AND (${scope.sql})
+      GROUP BY DATE(e.started_at),e.encounter_type,e.status ORDER BY service_date,e.encounter_type,e.status`,
+    [req.authUser.facility_id,from,to,...scope.params]);
     const quote=value=>`"${String(value??'').replaceAll('"','""')}"`;
     const csv=[['facility_code','facility_name','facility_type','region','district','service_date','encounter_type','workflow_status','count'].join(','),...rows.map(row=>[facility.code,facility.name,facility.facility_type,facility.region,facility.district,row.service_date.toISOString?.().slice(0,10)||row.service_date,row.encounter_type,row.status,row.total].map(quote).join(','))].join('\r\n');
     await pool.query('INSERT INTO audit_events (user_id,facility_id,action,entity_type,entity_id) VALUES (?,?,?,?,NULL)',
@@ -1121,10 +1677,82 @@ app.get('/api/reports/dhims-export.csv',allowRoles('FACILITY_ADMIN','REPORTING_O
   }catch(error){next(error);}
 });
 
+app.get('/api/reports/dhis2-data-values.csv',allowRoles('FACILITY_ADMIN','REPORTING_OFFICER'),async(req,res,next)=>{
+  try{
+    const currentMonth=new Date().toISOString().slice(0,7);
+    const from=String(req.query.from||currentMonth);
+    const to=String(req.query.to||currentMonth);
+    const monthPattern=/^\d{4}-(0[1-9]|1[0-2])$/;
+    if(!monthPattern.test(from)||!monthPattern.test(to)||from>to)return res.status(400).json({error:'Choose a valid inclusive month range using YYYY-MM.'});
+    const monthCount=(Number(to.slice(0,4))-Number(from.slice(0,4)))*12+Number(to.slice(5,7))-Number(from.slice(5,7))+1;
+    if(monthCount>36)return res.status(400).json({error:'A reporting export is limited to 36 months at a time.'});
+    const [[facility]]=await pool.query('SELECT dhims_org_unit_id FROM facilities WHERE id=?',[req.authUser.facility_id]);
+    if(!facility?.dhims_org_unit_id)return res.status(422).json({error:'Set the DHIS2 organisation unit ID in Reports → Ghana reporting before exporting.'});
+    const [mappingRows]=await pool.query(`SELECT metric_key,data_element_id,category_option_combo_id FROM facility_reporting_mappings
+      WHERE facility_id=? AND active=1`,[req.authUser.facility_id]);
+    if(!mappingRows.length)return res.status(422).json({error:'Activate at least one approved data-element mapping before exporting.'});
+    const startDate=`${from}-01`;
+    const endMonth=new Date(Date.UTC(Number(to.slice(0,4)),Number(to.slice(5,7)),1)).toISOString().slice(0,10);
+    const periods=Array.from({length:monthCount},(_,index)=>{
+      const month=new Date(Date.UTC(Number(from.slice(0,4)),Number(from.slice(5,7))-1+index,1));
+      return `${month.getUTCFullYear()}${String(month.getUTCMonth()+1).padStart(2,'0')}`;
+    });
+    const encounterScope=patientScopeCondition(req.authUser.dataPolicy.patientScope,'e.patient_id','e.facility_id',req.authUser.id);
+    const unitScope=(patientId,facilityId)=>patientScopeCondition(req.authUser.dataPolicy.patientScope,patientId,facilityId,req.authUser.id);
+    const admissionScope=unitScope('e.patient_id','e.facility_id');
+    const maternalScope=unitScope('m.patient_id','m.facility_id');
+    const immunisationScope=unitScope('i.patient_id','i.facility_id');
+    const outreachScope=unitScope('o.patient_id','o.facility_id');
+    const metricQueries={
+      OPD_VISITS:[`SELECT DATE_FORMAT(e.started_at,"%Y%m") AS period,COUNT(*) AS value FROM encounters e
+        WHERE e.facility_id=? AND e.encounter_type="OPD" AND e.started_at>=? AND e.started_at<? AND (${encounterScope.sql}) GROUP BY period`,
+      [req.authUser.facility_id,startDate,endMonth,...encounterScope.params]],
+      IPD_ADMISSIONS:[`SELECT DATE_FORMAT(a.admitted_at,"%Y%m") AS period,COUNT(*) AS value FROM admissions a
+        JOIN encounters e ON e.id=a.encounter_id AND e.facility_id=a.facility_id
+        WHERE a.facility_id=? AND a.admitted_at>=? AND a.admitted_at<? AND (${admissionScope.sql}) GROUP BY period`,
+      [req.authUser.facility_id,startDate,endMonth,...admissionScope.params]],
+      IPD_DISCHARGES:[`SELECT DATE_FORMAT(a.discharged_at,"%Y%m") AS period,COUNT(*) AS value FROM admissions a
+        JOIN encounters e ON e.id=a.encounter_id AND e.facility_id=a.facility_id
+        WHERE a.facility_id=? AND a.status="DISCHARGED" AND a.discharged_at>=? AND a.discharged_at<? AND (${admissionScope.sql}) GROUP BY period`,
+      [req.authUser.facility_id,startDate,endMonth,...admissionScope.params]],
+      MATERNAL_DELIVERIES:[`SELECT DATE_FORMAT(d.delivered_at,"%Y%m") AS period,COUNT(*) AS value FROM deliveries d
+        JOIN maternal_records m ON m.id=d.maternal_record_id AND m.facility_id=d.facility_id
+        WHERE d.facility_id=? AND d.delivered_at>=? AND d.delivered_at<? AND (${maternalScope.sql}) GROUP BY period`,
+      [req.authUser.facility_id,startDate,endMonth,...maternalScope.params]],
+      LAB_ORDERS:[`SELECT DATE_FORMAT(l.ordered_at,"%Y%m") AS period,COUNT(*) AS value FROM lab_orders l
+        JOIN encounters e ON e.id=l.encounter_id WHERE e.facility_id=? AND l.ordered_at>=? AND l.ordered_at<? AND (${encounterScope.sql}) GROUP BY period`,
+      [req.authUser.facility_id,startDate,endMonth,...encounterScope.params]],
+      IMMUNISATIONS:[`SELECT DATE_FORMAT(i.administered_on,"%Y%m") AS period,COUNT(*) AS value FROM immunisations i
+        WHERE i.facility_id=? AND i.administered_on>=? AND i.administered_on<? AND (${immunisationScope.sql}) GROUP BY period`,
+      [req.authUser.facility_id,startDate,endMonth,...immunisationScope.params]],
+      COMMUNITY_OUTREACH:[`SELECT DATE_FORMAT(o.visited_on,"%Y%m") AS period,COUNT(*) AS value FROM outreach_visits o
+        WHERE o.facility_id=? AND o.visited_on>=? AND o.visited_on<? AND (${outreachScope.sql}) GROUP BY period`,
+      [req.authUser.facility_id,startDate,endMonth,...outreachScope.params]]
+    };
+    const rows=[];
+    for(const mapping of mappingRows){
+      const query=metricQueries[mapping.metric_key];
+      if(!query)continue;
+      const [values]=await pool.query(query[0],query[1]);
+      const totals=new Map(values.map(row=>[String(row.period),Number(row.value)]));
+      for(const period of periods)rows.push({
+        dataElement:mapping.data_element_id,period,orgUnit:facility.dhims_org_unit_id,
+        categoryOptionCombo:mapping.category_option_combo_id,value:totals.get(period)||0
+      });
+    }
+    rows.sort((a,b)=>a.period.localeCompare(b.period)||a.dataElement.localeCompare(b.dataElement));
+    await pool.query('INSERT INTO audit_events (user_id,facility_id,action,entity_type,entity_id) VALUES (?,?,?,?,NULL)',
+      [req.authUser.id,req.authUser.facility_id,'EXPORT','dhis2_data_values']);
+    res.setHeader('Content-Type','text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition',`attachment; filename="hosp-dhis2-data-values-${from}-${to}.csv"`);
+    res.send(toDhis2Csv(rows));
+  }catch(error){next(error);}
+});
+
 app.use((error, req, res, next) => {
   console.error(`[API ${req.method} ${req.originalUrl}]`, error);
   if (res.headersSent) return next(error);
-  if(['ER_NO_SUCH_TABLE','ER_BAD_FIELD_ERROR'].includes(error.code)&&/facility_role_permissions|facility_role_data_policies|patient_user_assignments|patient_allergies|patient_identity_reviews|schema_migrations|lab_orders/.test(error.message||''))return res.status(503).json({error:'The HOSP database schema is out of date. Back up the database, then run npm run db:init from the project folder.'});
+  if(['ER_NO_SUCH_TABLE','ER_BAD_FIELD_ERROR'].includes(error.code)&&/facility_role_permissions|facility_role_data_policies|patient_user_assignments|facility_work_units|staff_work_unit_assignments|patient_work_unit_assignments|patient_allergies|patient_identity_reviews|facility_services|service_prices|facility_reporting_mappings|dhims_org_unit_id|client_mutation_id|beds|schema_migrations|lab_orders|auth_recovery_tokens|email_verified_at|session_version|password_changed_at|must_change_password/.test(error.message||''))return res.status(503).json({error:'The HOSP database schema is out of date. Back up the database, then run npm run db:init from the project folder.'});
   if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'A record with that identifier already exists.' });
   const message = process.env.NODE_ENV === 'production' ? 'The request could not be completed.' : (error.message || 'The request could not be completed.');
   res.status(500).json({ error: message });

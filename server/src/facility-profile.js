@@ -1,5 +1,14 @@
 export const ALWAYS_ON = ['overview', 'staff_access', 'facility_settings', 'team_messages'];
 
+export const FACILITY_SERVICE_CATALOG = [
+  ['patients', 'Patient records'], ['visits', 'OPD and visits'], ['clinical_records', 'Clinical notes and diagnoses'],
+  ['appointments', 'Appointments'], ['referrals', 'Referrals'], ['admissions', 'Admissions and beds'],
+  ['laboratory', 'Laboratory'], ['procedures', 'Procedures'], ['therapy', 'Therapy'],
+  ['prescriptions', 'Prescriptions'], ['pharmacy', 'Pharmacy'], ['medication_safety', 'Medication and allergy safety'],
+  ['billing', 'Billing'], ['maternal_child', 'Maternal and child health'], ['community_care', 'Community care'],
+  ['reports', 'Reports']
+].map(([key, label]) => ({ key, label, required: ['patients','visits'].includes(key) }));
+
 const shared = ['patients', 'visits', 'clinical_records', 'appointments', 'referrals', 'prescriptions', 'pharmacy', 'medication_safety', 'billing', 'maternal_child', 'reports', 'claims'];
 const outpatient = [...shared, 'laboratory', 'therapy'];
 const inpatient = [...outpatient, 'admissions', 'procedures'];
@@ -41,9 +50,11 @@ export async function seedFacilityOperations(connection, facilityId, facilityTyp
   for (const serviceKey of allowed) {
     await connection.query('INSERT IGNORE INTO facility_services (facility_id,service_key,enabled) VALUES (?,?,1)', [facilityId, serviceKey]);
   }
-  await connection.query(`UPDATE facility_services SET enabled=0 WHERE facility_id=? AND service_key NOT IN (${[...allowed].map(() => '?').join(',')})`, [facilityId, ...allowed]);
   for (const [code, name, category, amount] of TARIFFS[tariffKey(facilityType)]) {
     await connection.query(`INSERT IGNORE INTO service_prices (facility_id,service_code,name,category,amount) VALUES (?,?,?,?,?)`, [facilityId, code, name, category, amount]);
+  }
+  if (facilityType === 'CHPS') {
+    await connection.query(`INSERT IGNORE INTO facility_work_units (facility_id,unit_type,code,name) VALUES (?,?,?,?)`, [facilityId, 'CHPS_ZONE', 'ZONE-1', 'Community zone']);
   }
   if (!allowed.has('admissions')) return;
   const wards = facilityType === 'MATERNITY_HOME' || facilityType === 'POLYCLINIC'
@@ -55,9 +66,6 @@ export async function seedFacilityOperations(connection, facilityId, facilityTyp
     for (let bed = 1; bed <= 4; bed += 1) {
       await connection.query('INSERT IGNORE INTO beds (facility_id,work_unit_id,bed_code,status) VALUES (?,?,?,?)', [facilityId, unit.id, `${code}-${bed}`, 'EMPTY']);
     }
-  }
-  if (facilityType === 'CHPS') {
-    await connection.query(`INSERT IGNORE INTO facility_work_units (facility_id,unit_type,code,name) VALUES (?,?,?,?)`, [facilityId, 'CHPS_ZONE', 'ZONE-1', 'Community zone']);
   }
 }
 

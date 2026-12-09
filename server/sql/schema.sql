@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS facilities (
   name VARCHAR(160) NOT NULL,
   facility_type ENUM('CHPS','CLINIC','MATERNITY_HOME','HEALTH_CENTRE','POLYCLINIC','DISTRICT_HOSPITAL','REGIONAL_HOSPITAL','TEACHING_HOSPITAL','SPECIALIST','OTHER') NOT NULL,
   region VARCHAR(80) NOT NULL DEFAULT '', district VARCHAR(100) NOT NULL DEFAULT '', sub_district VARCHAR(100) NULL,
+  dhims_org_unit_id VARCHAR(64) NULL,
   active BOOLEAN NOT NULL DEFAULT TRUE,
   failed_login_attempts INT UNSIGNED NOT NULL DEFAULT 0,
   locked_until TIMESTAMP NULL,
@@ -13,8 +14,44 @@ CREATE TABLE IF NOT EXISTS facilities (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS facility_services (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  facility_id BIGINT UNSIGNED NOT NULL,
+  service_key VARCHAR(48) NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_facility_service (facility_id, service_key),
+  CONSTRAINT fk_facility_service_facility FOREIGN KEY (facility_id) REFERENCES facilities(id)
+);
+
+CREATE TABLE IF NOT EXISTS service_prices (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  facility_id BIGINT UNSIGNED NOT NULL,
+  service_code VARCHAR(48) NOT NULL,
+  name VARCHAR(160) NOT NULL,
+  category VARCHAR(48) NOT NULL,
+  amount DECIMAL(12,2) NOT NULL DEFAULT 0,
+  active BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_facility_service_price (facility_id, service_code),
+  CONSTRAINT fk_service_price_facility FOREIGN KEY (facility_id) REFERENCES facilities(id)
+);
+
+CREATE TABLE IF NOT EXISTS facility_reporting_mappings (
+  facility_id BIGINT UNSIGNED NOT NULL,
+  metric_key VARCHAR(48) NOT NULL,
+  data_element_id VARCHAR(64) NOT NULL,
+  category_option_combo_id VARCHAR(64) NULL,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (facility_id,metric_key),
+  CONSTRAINT fk_reporting_mapping_facility FOREIGN KEY (facility_id) REFERENCES facilities(id)
+);
+
 CREATE TABLE IF NOT EXISTS patients (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  client_mutation_id CHAR(36) NULL,
   patient_number VARCHAR(40) NOT NULL UNIQUE,
   given_name VARCHAR(100) NOT NULL, family_name VARCHAR(100) NOT NULL,
   other_names VARCHAR(150) NULL,
@@ -25,6 +62,7 @@ CREATE TABLE IF NOT EXISTS patients (
   emergency_contact_name VARCHAR(160) NULL, emergency_contact_phone VARCHAR(30) NULL,
   archived_at TIMESTAMP NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_patient_client_mutation (client_mutation_id),
   INDEX idx_patient_name (family_name, given_name), INDEX idx_patient_phone (phone), INDEX idx_patient_nhis (nhis_number)
 );
 
@@ -41,6 +79,7 @@ CREATE TABLE IF NOT EXISTS patient_facilities (
 
 CREATE TABLE IF NOT EXISTS encounters (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  client_mutation_id CHAR(36) NULL,
   patient_id BIGINT UNSIGNED NOT NULL, facility_id BIGINT UNSIGNED NOT NULL,
   encounter_type ENUM('OPD','IPD','COMMUNITY','MATERNITY','EMERGENCY') NOT NULL DEFAULT 'OPD',
   started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -51,6 +90,7 @@ CREATE TABLE IF NOT EXISTS encounters (
   CONSTRAINT fk_enc_facility FOREIGN KEY (facility_id) REFERENCES facilities(id),
   UNIQUE KEY uq_encounter_id_facility (id,facility_id),
   CONSTRAINT fk_enc_patient_facility FOREIGN KEY (patient_id,facility_id) REFERENCES patient_facilities(patient_id,facility_id),
+  UNIQUE KEY uq_encounter_client_mutation (client_mutation_id),
   INDEX idx_enc_facility_date (facility_id, started_at), INDEX idx_enc_status (status)
 );
 
@@ -171,12 +211,26 @@ CREATE TABLE IF NOT EXISTS users (
   facility_id BIGINT UNSIGNED NOT NULL,
   display_name VARCHAR(160) NOT NULL,
   email VARCHAR(190) NOT NULL UNIQUE,
+  email_verified_at TIMESTAMP NULL,
   password_hash VARCHAR(255) NOT NULL,
   role ENUM('SYSTEM_ADMIN','FACILITY_ADMIN','CLINICIAN','NURSE_MIDWIFE','LAB_TECH','PHARMACIST','RECORDS_OFFICER','CASHIER','REPORTING_OFFICER') NOT NULL,
   active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_user_facility FOREIGN KEY (facility_id) REFERENCES facilities(id),
   UNIQUE KEY uq_user_id_facility (id,facility_id)
+);
+
+CREATE TABLE IF NOT EXISTS auth_recovery_tokens (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ user_id BIGINT UNSIGNED NOT NULL,
+ purpose ENUM('PASSWORD_RESET','EMAIL_VERIFICATION') NOT NULL,
+ token_hash CHAR(64) NOT NULL UNIQUE,
+ expires_at TIMESTAMP NOT NULL,
+ used_at TIMESTAMP NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ CONSTRAINT fk_auth_recovery_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+ INDEX idx_auth_recovery_user_purpose (user_id,purpose,created_at),
+ INDEX idx_auth_recovery_expiry (expires_at,used_at)
 );
 
 CREATE TABLE IF NOT EXISTS patient_allergies (
@@ -291,6 +345,20 @@ CREATE TABLE IF NOT EXISTS patient_work_unit_assignments (
   CONSTRAINT fk_patient_unit_patient FOREIGN KEY (patient_id,facility_id) REFERENCES patient_facilities(patient_id,facility_id),
   CONSTRAINT fk_patient_unit_unit FOREIGN KEY (work_unit_id,facility_id) REFERENCES facility_work_units(id,facility_id),
   CONSTRAINT fk_patient_unit_assigner FOREIGN KEY (assigned_by,facility_id) REFERENCES users(id,facility_id)
+);
+
+CREATE TABLE IF NOT EXISTS beds (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  facility_id BIGINT UNSIGNED NOT NULL,
+  work_unit_id BIGINT UNSIGNED NOT NULL,
+  bed_code VARCHAR(48) NOT NULL,
+  status ENUM('EMPTY','OCCUPIED','OUT_OF_SERVICE') NOT NULL DEFAULT 'EMPTY',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_bed_facility_code (facility_id,bed_code),
+  UNIQUE KEY uq_bed_id_facility (id,facility_id),
+  CONSTRAINT fk_bed_facility FOREIGN KEY (facility_id) REFERENCES facilities(id),
+  CONSTRAINT fk_bed_work_unit_facility FOREIGN KEY (work_unit_id,facility_id) REFERENCES facility_work_units(id,facility_id),
+  INDEX idx_bed_unit_status (facility_id,work_unit_id,status)
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (

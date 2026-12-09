@@ -5,10 +5,16 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { seedFacilityRolePermissions } from '../src/access.js';
+import { seedFacilityOperations } from '../src/facility-profile.js';
+import { isValidPassword } from '../src/password-recovery.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dbName = process.env.DB_NAME || 'hosp_ghana';
 if (!/^[A-Za-z0-9_]+$/.test(dbName)) throw new Error('DB_NAME may contain only letters, digits, and underscores.');
+const bootstrapPassword=process.env.BOOTSTRAP_ADMIN_PASSWORD;
+const demoPassword=process.env.DEMO_USERS_PASSWORD||bootstrapPassword;
+if(!isValidPassword(bootstrapPassword))throw new Error('Set BOOTSTRAP_ADMIN_PASSWORD to 12–72 characters (maximum 72 UTF-8 bytes) in .env before initializing.');
+if(!isValidPassword(demoPassword))throw new Error('DEMO_USERS_PASSWORD must be 12–72 characters (maximum 72 UTF-8 bytes).');
 const connection = await mysql.createConnection({ host: process.env.DB_HOST || '127.0.0.1', port: Number(process.env.DB_PORT || 3306), user: process.env.DB_USER || 'root', password: process.env.DB_PASSWORD || '', multipleStatements: true });
 
 async function hasIndex(table, index) {
@@ -27,6 +33,16 @@ async function hasColumn(table, column) {
   const [[row]] = await connection.query(`SELECT 1 AS present FROM information_schema.columns
     WHERE table_schema=DATABASE() AND table_name=? AND column_name=? LIMIT 1`, [table, column]);
   return Boolean(row);
+}
+
+async function ensureSchemaForeignKeyPrerequisites() {
+  const [[usersTable]] = await connection.query(`SELECT 1 AS present FROM information_schema.tables
+    WHERE table_schema=DATABASE() AND table_name='users' LIMIT 1`);
+  if (!usersTable || await hasIndex('users', 'uq_user_id_facility')) return;
+  if (!await hasColumn('users', 'facility_id')) {
+    throw new Error('Cannot add facility-scoped work-unit constraints: the existing users table has no facility_id column.');
+  }
+  await connection.query('ALTER TABLE users ADD UNIQUE KEY uq_user_id_facility (id,facility_id)');
 }
 
 async function ensureTenantIntegrity() {
@@ -101,6 +117,59 @@ async function ensureScopedAccessAndSessions() {
     ENUM('FACILITY','ASSIGNED_PATIENTS','DEPARTMENT','WARD','CHPS_ZONE','CARE_TEAM') NOT NULL DEFAULT 'FACILITY'`);
 }
 
+async function ensureFacilityProfiles() {
+  const columns = [
+    ['medicines', 'unit_price', 'DECIMAL(12,2) NOT NULL DEFAULT 0'],
+    ['admissions', 'bed_id', 'BIGINT UNSIGNED NULL'],
+    ['invoices', 'payer', "ENUM('CASH','NHIS','EXEMPT','MOBILE_MONEY','OTHER') NOT NULL DEFAULT 'CASH'"]
+  ];
+  for (const [table, name, definition] of columns) {
+    if (!await hasColumn(table, name)) await connection.query(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+  }
+  if (!await hasIndex('admissions', 'idx_admission_bed')) {
+    await connection.query('ALTER TABLE admissions ADD INDEX idx_admission_bed (facility_id,bed_id,status)');
+  }
+  if (!await hasConstraint('admissions', 'fk_admission_bed_facility')) {
+    await connection.query(`ALTER TABLE admissions ADD CONSTRAINT fk_admission_bed_facility
+      FOREIGN KEY (bed_id,facility_id) REFERENCES beds(id,facility_id)`);
+  }
+}
+
+async function ensureOfflineReporting() {
+  const columns = [
+    ['facilities', 'dhims_org_unit_id', 'VARCHAR(64) NULL'],
+    ['patients', 'client_mutation_id', 'CHAR(36) NULL'],
+    ['encounters', 'client_mutation_id', 'CHAR(36) NULL']
+  ];
+  for (const [table, name, definition] of columns) {
+    if (!await hasColumn(table, name)) await connection.query(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+  }
+  if (!await hasIndex('patients', 'uq_patient_client_mutation')) {
+    await connection.query('ALTER TABLE patients ADD UNIQUE KEY uq_patient_client_mutation (client_mutation_id)');
+  }
+  if (!await hasIndex('encounters', 'uq_encounter_client_mutation')) {
+    await connection.query('ALTER TABLE encounters ADD UNIQUE KEY uq_encounter_client_mutation (client_mutation_id)');
+  }
+}
+
+async function ensurePasswordRecovery() {
+  if (!await hasColumn('users', 'email_verified_at')) {
+    await connection.query('ALTER TABLE users ADD COLUMN email_verified_at TIMESTAMP NULL');
+  }
+  await connection.query(`CREATE TABLE IF NOT EXISTS auth_recovery_tokens (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    user_id BIGINT UNSIGNED NOT NULL,
+    purpose ENUM('PASSWORD_RESET','EMAIL_VERIFICATION') NOT NULL,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    expires_at TIMESTAMP NOT NULL,
+    used_at TIMESTAMP NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_auth_recovery_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    INDEX idx_auth_recovery_user_purpose (user_id,purpose,created_at),
+    INDEX idx_auth_recovery_expiry (expires_at,used_at)
+  )`);
+}
+
 async function runMigrations() {
   await connection.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
     version VARCHAR(100) PRIMARY KEY, description VARCHAR(240) NOT NULL,
@@ -109,7 +178,10 @@ async function runMigrations() {
   const migrations = [
     ['001_tenant_integrity', 'Enforce same-facility patient, staff, and encounter relationships', ensureTenantIntegrity],
     ['002_lab_workflow', 'Add specimen collection, verification, and critical-result workflow fields', ensureLabWorkflow],
-    ['003_scoped_access_sessions', 'Add work-unit patient scopes and account session controls', ensureScopedAccessAndSessions]
+    ['003_scoped_access_sessions', 'Add work-unit patient scopes and account session controls', ensureScopedAccessAndSessions],
+    ['004_facility_profiles', 'Add facility service profiles, configurable pricing, and bed references', ensureFacilityProfiles],
+    ['005_offline_reporting', 'Add idempotent offline patient/visit keys and Ghana reporting mappings', ensureOfflineReporting],
+    ['006_password_recovery', 'Add verified email and one-time password recovery tokens', ensurePasswordRecovery]
   ];
   for (const [version, description, apply] of migrations) {
     const [[row]] = await connection.query('SELECT version FROM schema_migrations WHERE version=?', [version]);
@@ -123,23 +195,22 @@ async function runMigrations() {
 try {
   await connection.query(`CREATE DATABASE IF NOT EXISTS \`${dbName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`);
   await connection.query(`USE \`${dbName}\``);
+  await ensureSchemaForeignKeyPrerequisites();
   const schema = await readFile(path.join(here, '..', 'sql', 'schema.sql'), 'utf8');
   await connection.query(schema);
   await runMigrations();
-  const [facilities] = await connection.query('SELECT id FROM facilities');
-  for (const facility of facilities) await seedFacilityRolePermissions(connection, facility.id);
-  if (!process.env.BOOTSTRAP_ADMIN_PASSWORD || process.env.BOOTSTRAP_ADMIN_PASSWORD.length < 12) {
-    throw new Error('Set BOOTSTRAP_ADMIN_PASSWORD to at least 12 characters in .env before initializing.');
+  const [facilities] = await connection.query('SELECT id,facility_type FROM facilities');
+  for (const facility of facilities) {
+    await seedFacilityRolePermissions(connection, facility.id);
+    await seedFacilityOperations(connection, facility.id, facility.facility_type);
   }
-  const passwordHash = await bcrypt.hash(process.env.BOOTSTRAP_ADMIN_PASSWORD, 12);
+  const passwordHash = await bcrypt.hash(bootstrapPassword, 12);
   await connection.query(`INSERT IGNORE INTO users (facility_id, display_name, email, password_hash, role)
     VALUES (1, 'System Administrator', ?, ?, 'SYSTEM_ADMIN')`,
     [process.env.BOOTSTRAP_ADMIN_EMAIL || 'admin@hosp.local', passwordHash]);
 
   // Fictional role walkthrough accounts. INSERT IGNORE keeps passwords and
   // facility assignments intact when this additive initializer is rerun.
-  const demoPassword = process.env.DEMO_USERS_PASSWORD || process.env.BOOTSTRAP_ADMIN_PASSWORD;
-  if (demoPassword.length < 12) throw new Error('DEMO_USERS_PASSWORD must be at least 12 characters.');
   const demoPasswordHash = await bcrypt.hash(demoPassword, 12);
   const facilityRows = await connection.query('SELECT id,code,name,facility_type FROM facilities WHERE code IN (?,?,?,?,?,?)',
     ['FAC-001','FAC-002','FAC-003','FAC-004','FAC-005','FAC-006']);
